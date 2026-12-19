@@ -1,5 +1,5 @@
 import { BaiduSyncSettings } from "../settings/settings";
-import { BaiduClient } from "../baidu/client";
+import { BaiduClient, MAX_BFS_CONCURRENCY } from "../baidu/client";
 import { BaiduUploader } from "../baidu/uploader";
 import { BaiduDownloader } from "../baidu/downloader";
 import { BaiduFileMeta, FatalApiError, sanitizeErrorMessage } from "../baidu/types";
@@ -69,6 +69,11 @@ export interface VaultSyncBridge {
   statFast?(path: string): Promise<VaultFileStat | null>;
   list(dir: string): Promise<{ files: string[]; folders: string[] }>;
   mkdir(path: string): Promise<void>;
+  /**
+   * Non-recursive removal of an empty local directory (mirrors `adapter.rmdir(path, false)`).
+   * Optional so legacy test harnesses without rmdir keep working seamlessly.
+   */
+  rmdir?(path: string): Promise<void>;
   readBinary(path: string): Promise<ArrayBuffer>;
   writeBinary(path: string, data: ArrayBuffer): Promise<void>;
   trashFile(path: string): Promise<void>;
@@ -105,9 +110,16 @@ interface SyncRunContext {
   statFast: (path: string) => Promise<VaultFileStat | null>;
   list: (dir: string) => Promise<{ files: string[]; folders: string[] }>;
   mkdir: (path: string) => Promise<void>;
+  rmdir?: (path: string) => Promise<void>;
   readBinary: (path: string) => Promise<ArrayBuffer>;
   writeBinary: (path: string, data: ArrayBuffer) => Promise<void>;
   trashFile: (path: string) => Promise<void>;
+}
+
+interface EmptyDirRunTracker {
+  onLocalTrashed: (diskPath: string) => void;
+  onLocalWritten: (diskPath: string) => void;
+  onRemoteUploaded: (canonicalPath: string) => void;
 }
 
 const ECHO_SUPPRESSION_MS = 3000;
@@ -171,8 +183,17 @@ interface ExecuteRunState {
   readonly startTime: number;
   readonly progress: SyncRunProgress;
   readonly ensuredDirs: Set<string>;
+  rawRemoteFilePaths: Set<string>;
+  rawRemoteDirs: Map<string, string>;
+  remoteDirCaseCollisions: Set<string>;
+  readonly succeededRemoteDeletes: Set<string>;
+  readonly trashedLocalPaths: string[];
+  readonly uploadedRemotePaths: Set<string>;
+  readonly taintedRemoteDirs: Set<string>;
+  readonly emptyDirTracker: EmptyDirRunTracker;
   manifestReset: boolean;
   runSucceeded: boolean;
+  cleanedRemoteDirs: number;
 }
 
 export function normalizeAndValidateRemoteBasePath(raw: string): {
@@ -204,6 +225,32 @@ function normalizeRemoteBase(remoteBasePath: string): string {
   const trimmed = (remoteBasePath || "").trim().replace(/\\/g, "/").replace(/\/+/g, "/").replace(/\/+$/, "");
   if (!trimmed || trimmed === "/") return "";
   return trimmed.startsWith("/") ? trimmed.normalize("NFC") : `/${trimmed}`.normalize("NFC");
+}
+
+function getStrictAncestorDirs(relPath: string): string[] {
+  const clean = relPath
+    .replace(/\\/g, "/")
+    .replace(/^\/+/, "")
+    .replace(/\/+$/, "")
+    .normalize("NFC");
+  const ancestors: string[] = [];
+  let idx = clean.lastIndexOf("/");
+  while (idx > 0) {
+    ancestors.push(clean.slice(0, idx));
+    idx = clean.lastIndexOf("/", idx - 1);
+  }
+  return ancestors;
+}
+
+function getStrictDiskAncestorDirs(diskPath: string): string[] {
+  const clean = diskPath.replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/+$/, "");
+  const ancestors: string[] = [];
+  let idx = clean.lastIndexOf("/");
+  while (idx > 0) {
+    ancestors.push(clean.slice(0, idx));
+    idx = clean.lastIndexOf("/", idx - 1);
+  }
+  return ancestors;
 }
 
 function isLikelyExpiredDlinkError(err: unknown): boolean {
@@ -521,6 +568,10 @@ export class SyncEngine {
         this.runVaultOp(ctx, `list(${dir || "/"})`, this.fsMetaTimeoutMs, () => this.vault.list(dir)),
       mkdir: (path: string) =>
         this.runVaultOp(ctx, `mkdir(${path})`, this.fsMetaTimeoutMs, () => this.vault.mkdir(path)),
+      rmdir: this.vault.rmdir
+        ? (path: string) =>
+            this.runVaultOp(ctx, `rmdir(${path})`, this.fsMetaTimeoutMs, () => this.vault.rmdir!(path))
+        : undefined,
       readBinary: (path: string) =>
         this.runVaultOp(ctx, `readBinary(${path})`, this.fsBinaryTimeoutMs, () =>
           this.vault.readBinary(path)
@@ -1010,8 +1061,29 @@ export class SyncEngine {
       startTime: Date.now(),
       progress: { processed: 0, totalOps: 0, completedMutations: 0 },
       ensuredDirs: new Set<string>(),
+      rawRemoteFilePaths: new Set<string>(),
+      rawRemoteDirs: new Map<string, string>(),
+      remoteDirCaseCollisions: new Set<string>(),
+      succeededRemoteDeletes: new Set<string>(),
+      trashedLocalPaths: [],
+      uploadedRemotePaths: new Set<string>(),
+      taintedRemoteDirs: new Set<string>(),
+      emptyDirTracker: {
+        onLocalTrashed: (diskPath: string) => {
+          run.trashedLocalPaths.push(diskPath);
+        },
+        onLocalWritten: (diskPath: string) => {
+          for (const anc of getStrictAncestorDirs(diskPath)) {
+            run.ensuredDirs.add(anc);
+          }
+        },
+        onRemoteUploaded: (canonicalPath: string) => {
+          run.uploadedRemotePaths.add(canonicalPath.normalize("NFC"));
+        }
+      },
       manifestReset: false,
-      runSucceeded: false
+      runSucceeded: false,
+      cleanedRemoteDirs: 0
     };
     let tombstoneShards: RemoteTombstoneShardRef[] = [];
 
@@ -1019,16 +1091,24 @@ export class SyncEngine {
       run.currentDeviceId = await this.ensureDeviceId(settings);
       await this.loadRunBaseline(ctx, cleanBase, run.currentDeviceId);
 
-      // Step 1: Scan local files
+      // Step 1: Scan local files & directories
       this.setState("diffing", t("engine.scanningLocal"));
-      const localFiles = await this.scanLocalFiles(ctx, settings);
+      const { files: localFiles, dirs: localDirs } = await this.scanLocalVault(ctx, settings);
 
-      // Step 2: Scan remote files (including case-collision detection & cloud tombstone shards)
+      // Step 2: Scan remote files & directories (including unfiltered raw paths, case collisions & tombstones)
       this.setState("diffing", t("engine.scanningRemote"));
-      const remoteScan = await this.scanRemoteFiles(cleanBase);
-      const remoteFiles = remoteScan.files;
-      const caseCollisions = remoteScan.caseCollisions;
-      tombstoneShards = remoteScan.tombstoneShards;
+      const {
+        files: remoteFiles,
+        caseCollisions,
+        tombstoneShards: scannedTombstoneShards,
+        rawRemoteFilePaths,
+        rawRemoteDirs,
+        remoteDirCaseCollisions
+      } = await this.scanRemoteFiles(cleanBase);
+      tombstoneShards = scannedTombstoneShards;
+      run.rawRemoteFilePaths = rawRemoteFilePaths;
+      run.rawRemoteDirs = rawRemoteDirs;
+      run.remoteDirCaseCollisions = remoteDirCaseCollisions;
 
       // Step 2.5: Incrementally sync cloud tombstone shards (fail-closed on decrypt/fetch error)
       if (tombstoneShards.length > 0) {
@@ -1107,6 +1187,21 @@ export class SyncEngine {
       await this.backfillLegacyE2EELocalMd5(localFiles, remoteFiles, settings, ctx);
 
       if (plans.length === 0) {
+        // Best-effort bidirectional empty folder cleanup (upstream v1.2.2) even when no file ops.
+        if (settings.cleanEmptyFolders !== false && ctx.isCurrent() && !ctx.bridgeDead) {
+          run.cleanedRemoteDirs = await this.cleanupEmptyRemoteDirs({
+            cleanBase,
+            rawRemoteFilePaths: run.rawRemoteFilePaths,
+            rawRemoteDirs: run.rawRemoteDirs,
+            remoteDirCaseCollisions: run.remoteDirCaseCollisions,
+            localDirs,
+            succeededRemoteDeletes: run.succeededRemoteDeletes,
+            uploadedRemotePaths: run.uploadedRemotePaths,
+            taintedRemoteDirs: run.taintedRemoteDirs,
+            settings,
+            ctx
+          });
+        }
         await this.flushTombstonesAndSaveManifest(run, tombstoneShards, false);
         run.runSucceeded = true;
         if (stats.errors > 0) {
@@ -1114,8 +1209,12 @@ export class SyncEngine {
           this.setState("idle", t("engine.stateComplete"));
           return { success: false, stats };
         }
-        this.addLog("info", t("engine.upToDate"));
-        this.setState("idle", t("engine.stateUpToDate"));
+        if (run.cleanedRemoteDirs > 0) {
+          this.setState("idle", t("engine.stateComplete"));
+        } else {
+          this.addLog("info", t("engine.upToDate"));
+          this.setState("idle", t("engine.stateUpToDate"));
+        }
         return { success: true, stats };
       }
 
@@ -1158,6 +1257,29 @@ export class SyncEngine {
 
       // Phase 3: Execute concurrent UPLOAD / DOWNLOAD / CONFLICT / DELETE_CONFLICT / manifest updates
       await this.executeQueuedPhase(otherItems, run, prefetchedMetas, remoteFiles);
+
+      // Phase 4: Best-effort bidirectional empty folder cleanup
+      // 4a) Local: prune ONLY ancestor folders emptied by DELETE_LOCAL / DELETE_CONFLICT in this run.
+      // 4b) Remote: prune strictly empty remote folders absent locally (with real-time pre-delete check).
+      if (settings.cleanEmptyFolders !== false && ctx.isCurrent() && !ctx.bridgeDead) {
+        if (run.trashedLocalPaths.length > 0) {
+          await this.cleanupEmptyLocalDirs(run.trashedLocalPaths, localDirs, ctx);
+        }
+        if (ctx.isCurrent() && !ctx.bridgeDead) {
+          run.cleanedRemoteDirs = await this.cleanupEmptyRemoteDirs({
+            cleanBase,
+            rawRemoteFilePaths: run.rawRemoteFilePaths,
+            rawRemoteDirs: run.rawRemoteDirs,
+            remoteDirCaseCollisions: run.remoteDirCaseCollisions,
+            localDirs,
+            succeededRemoteDeletes: run.succeededRemoteDeletes,
+            uploadedRemotePaths: run.uploadedRemotePaths,
+            taintedRemoteDirs: run.taintedRemoteDirs,
+            settings,
+            ctx
+          });
+        }
+      }
 
       // Step 5: Flush cloud tombstone shard (if dirty), GC retired peer shards, save cache, manifest & settings
       await this.flushTombstonesAndSaveManifest(run, tombstoneShards, true);
@@ -1535,7 +1657,12 @@ export class SyncEngine {
 
   /** Phase 1: batched remote deletions with local-existence TOCTOU guard + tombstone recording. */
   private async executeRemoteDeletes(items: SyncPlanItem[], run: ExecuteRunState): Promise<void> {
-    const { ctx, settings, stats, progress } = run;
+    const { ctx, settings, stats, progress, taintedRemoteDirs, succeededRemoteDeletes } = run;
+    const markAncestorsTainted = (relPath: string): void => {
+      for (const anc of getStrictAncestorDirs(relPath)) {
+        taintedRemoteDirs.add(anc);
+      }
+    };
     for (let i = 0; i < items.length; i += DELETE_BATCH_SIZE) {
       if (!ctx.isCurrent()) break;
       const batch = items.slice(i, i + DELETE_BATCH_SIZE);
@@ -1547,6 +1674,7 @@ export class SyncEngine {
         const localDiskPath = b.local?.path ?? b.path;
         if (await ctx.exists(localDiskPath)) {
           stats.skipped++;
+          markAncestorsTainted(b.path);
           this.addLog("warn", t("engine.deleteRemoteSkippedRestored", { path: b.path }));
         } else {
           toDelete.push(b);
@@ -1560,6 +1688,7 @@ export class SyncEngine {
           if (!ctx.isCurrent()) break;
           const deletedAt = Date.now();
           for (const b of toDelete) {
+            succeededRemoteDeletes.add(b.path.normalize("NFC"));
             const plainHash = b.manifest
               ? getBaselinePlainMd5(b.manifest, settings.enableE2EE)
               : !settings.enableE2EE && b.remote?.md5
@@ -1591,6 +1720,9 @@ export class SyncEngine {
           }
         } catch (err: unknown) {
           stats.errors += toDelete.length;
+          for (const b of toDelete) {
+            markAncestorsTainted(b.path);
+          }
           const msg = err instanceof Error ? err.message : String(err);
           this.addLog(
             "error",
@@ -1618,8 +1750,14 @@ export class SyncEngine {
     prefetchedMetas: Map<string, BaiduFileMeta>,
     remoteFiles: Map<string, RemoteFileInfo>
   ): Promise<void> {
-    const { ctx, settings, stats, progress, ensuredDirs } = run;
+    const { ctx, settings, stats, progress, ensuredDirs, taintedRemoteDirs } = run;
     if (items.length === 0 || !ctx.isCurrent()) return;
+
+    const markAncestorsTainted = (relPath: string): void => {
+      for (const anc of getStrictAncestorDirs(relPath)) {
+        taintedRemoteDirs.add(anc);
+      }
+    };
 
     const tasks = items.map((item) =>
       ctx.queue.add(async () => {
@@ -1631,7 +1769,8 @@ export class SyncEngine {
             prefetchedMetas,
             remoteFiles,
             ensuredDirs,
-            ctx
+            ctx,
+            run.emptyDirTracker
           );
           if (!ctx.isCurrent()) return;
           if (outcome === "uploaded") {
@@ -1648,6 +1787,7 @@ export class SyncEngine {
             progress.completedMutations++;
           } else if (outcome === "skipped") {
             stats.skipped++;
+            markAncestorsTainted(item.path);
           } else if (outcome === "manifest") {
             progress.completedMutations++;
           }
@@ -1657,6 +1797,7 @@ export class SyncEngine {
           }
           if (!ctx.isCurrent()) return;
           stats.errors++;
+          markAncestorsTainted(item.path);
           const msg = err instanceof Error ? err.message : String(err);
           this.addLog("error", t("engine.itemFailed", { path: item.path }), msg);
         } finally {
@@ -1764,7 +1905,8 @@ export class SyncEngine {
     prefetchedMetas: Map<string, BaiduFileMeta>,
     remoteFiles: Map<string, RemoteFileInfo>,
     ensuredDirs: Set<string>,
-    ctx: SyncRunContext
+    ctx: SyncRunContext,
+    emptyDirTracker?: EmptyDirRunTracker
   ): Promise<"uploaded" | "downloaded" | "deleted" | "conflict" | "skipped" | "manifest" | "none"> {
     const localDiskPath = item.local?.path ?? item.path;
 
@@ -1833,6 +1975,7 @@ export class SyncEngine {
         }
 
         this.tombstones.clearOwnEntry(item.path);
+        emptyDirTracker?.onRemoteUploaded(item.path);
         this.manifest.set({
           path: item.path,
           remotePath: item.remotePath,
@@ -1884,6 +2027,7 @@ export class SyncEngine {
         this.markSyncWrite(localDiskPath);
         await ctx.writeBinary(localDiskPath, buffer);
         this.markSyncWrite(localDiskPath);
+        emptyDirTracker?.onLocalWritten(localDiskPath);
         const stat = await ctx.stat(localDiskPath);
 
         if (!ctx.isCurrent()) {
@@ -1969,12 +2113,14 @@ export class SyncEngine {
           this.markSyncWrite(conflictPath);
           await ctx.writeBinary(conflictPath, remoteBuffer);
           this.markSyncWrite(conflictPath);
+          emptyDirTracker?.onLocalWritten(conflictPath);
           const conflictStat = await ctx.stat(conflictPath);
           const conflictUploadRes = await this.uploader.uploadFile(conflictRemotePath, remoteBuffer, {
             enableE2EE: settings.enableE2EE,
             e2eePassword: settings.e2eePassword
           });
           if (!ctx.isCurrent()) return "none";
+          emptyDirTracker?.onRemoteUploaded(conflictPath);
           this.manifest.set({
             path: conflictPath,
             remotePath: conflictRemotePath,
@@ -1992,6 +2138,7 @@ export class SyncEngine {
             e2eePassword: settings.e2eePassword
           });
           if (!ctx.isCurrent()) return "none";
+          emptyDirTracker?.onRemoteUploaded(item.path);
           // Record preLocalStat.mtime (exact mtime of localBuffer), NOT post-upload stat,
           // so edits made while uploading are detected and synced on the next run.
           this.manifest.set({
@@ -2022,12 +2169,14 @@ export class SyncEngine {
           this.markSyncWrite(conflictPath);
           await ctx.writeBinary(conflictPath, localBuffer);
           this.markSyncWrite(conflictPath);
+          emptyDirTracker?.onLocalWritten(conflictPath);
           const conflictStat = await ctx.stat(conflictPath);
           const conflictUploadRes = await this.uploader.uploadFile(conflictRemotePath, localBuffer, {
             enableE2EE: settings.enableE2EE,
             e2eePassword: settings.e2eePassword
           });
           if (!ctx.isCurrent()) return "none";
+          emptyDirTracker?.onRemoteUploaded(conflictPath);
           this.manifest.set({
             path: conflictPath,
             remotePath: conflictRemotePath,
@@ -2105,6 +2254,7 @@ export class SyncEngine {
         this.markSyncWrite(conflictPath);
         await ctx.writeBinary(conflictPath, localBuffer);
         this.markSyncWrite(conflictPath);
+        emptyDirTracker?.onLocalWritten(conflictPath);
         const conflictStat = await ctx.stat(conflictPath);
 
         const conflictUploadRes = await this.uploader.uploadFile(conflictRemotePath, localBuffer, {
@@ -2114,6 +2264,7 @@ export class SyncEngine {
         if (!ctx.isCurrent()) return "none";
 
         this.tombstones.clearOwnEntry(conflictPath);
+        emptyDirTracker?.onRemoteUploaded(conflictPath);
         this.manifest.set({
           path: conflictPath,
           remotePath: conflictRemotePath,
@@ -2137,6 +2288,7 @@ export class SyncEngine {
           this.markSyncWrite(localDiskPath);
           await ctx.trashFile(localDiskPath);
           this.markSyncWrite(localDiskPath);
+          emptyDirTracker?.onLocalTrashed(localDiskPath);
           if (ctx.isCurrent()) {
             this.manifest.delete(item.path);
           }
@@ -2189,6 +2341,7 @@ export class SyncEngine {
           this.markSyncWrite(localDiskPath);
           await ctx.trashFile(localDiskPath);
           this.markSyncWrite(localDiskPath);
+          emptyDirTracker?.onLocalTrashed(localDiskPath);
           this.addLog("info", t("engine.deleteLocalSuccess", { path: item.path }));
         }
         if (ctx.isCurrent()) {
@@ -2402,11 +2555,359 @@ export class SyncEngine {
     }
   }
 
+  private isProtectedDirectory(relDir: string): boolean {
+    const norm = relDir
+      .replace(/\\/g, "/")
+      .replace(/^\/+/, "")
+      .replace(/\/+$/, "")
+      .normalize("NFC");
+    if (!norm) {
+      return true;
+    }
+
+    const cleanConfigDir = this.vault.configDir
+      .replace(/\\/g, "/")
+      .replace(/^\/+/, "")
+      .replace(/\/+$/, "")
+      .normalize("NFC");
+    if (
+      cleanConfigDir &&
+      (norm === cleanConfigDir ||
+        norm === `${cleanConfigDir}/plugins` ||
+        norm === `${cleanConfigDir}/themes` ||
+        norm === `${cleanConfigDir}/snippets`)
+    ) {
+      return true;
+    }
+
+    if (
+      norm === ".bdsync-meta" ||
+      norm.startsWith(".bdsync-meta/") ||
+      norm === ".trash" ||
+      norm.startsWith(".trash/") ||
+      norm === ".git" ||
+      norm.startsWith(".git/") ||
+      norm.endsWith("/.git") ||
+      norm.includes("/.git/")
+    ) {
+      return true;
+    }
+
+    return this.filter.shouldIgnore(norm, true);
+  }
+
+  /**
+   * Best-effort local empty directory cleanup strictly scoped to ancestor folders
+   * emptied by `DELETE_LOCAL` / `DELETE_CONFLICT` during this sync run.
+   * Never touches user-created local empty folders and always uses non-recursive `rmdir`.
+   */
+  private async cleanupEmptyLocalDirs(
+    trashedLocalPaths: string[],
+    localDirs: Set<string>,
+    ctx: SyncRunContext
+  ): Promise<number> {
+    if (!ctx.rmdir || trashedLocalPaths.length === 0) {
+      return 0;
+    }
+
+    const candidateMap = new Map<string, string>(); // canonical NFC -> local disk path
+    for (const diskPath of trashedLocalPaths) {
+      for (const diskAnc of getStrictDiskAncestorDirs(diskPath)) {
+        const canonical = diskAnc.normalize("NFC");
+        if (!candidateMap.has(canonical)) {
+          candidateMap.set(canonical, diskAnc);
+        }
+      }
+    }
+
+    if (candidateMap.size === 0) {
+      return 0;
+    }
+
+    // Sort strictly deepest-first so nested emptied chains collapse bottom-up
+    const sortedCandidates = Array.from(candidateMap.entries()).sort((a, b) => {
+      const depthDiff = b[0].split("/").length - a[0].split("/").length;
+      return depthDiff !== 0 ? depthDiff : a[0].localeCompare(b[0]);
+    });
+
+    const blockedAncestors = new Set<string>();
+    const blockParentsOf = (canonicalDir: string) => {
+      for (const anc of getStrictAncestorDirs(canonicalDir)) {
+        blockedAncestors.add(anc);
+      }
+    };
+
+    let cleanedCount = 0;
+
+    for (const [canonicalDir, diskDir] of sortedCandidates) {
+      if (!ctx.isCurrent() || ctx.bridgeDead) {
+        break;
+      }
+      if (blockedAncestors.has(canonicalDir)) {
+        continue;
+      }
+      if (this.isProtectedDirectory(canonicalDir)) {
+        blockParentsOf(canonicalDir);
+        continue;
+      }
+
+      try {
+        if (!(await ctx.exists(diskDir))) {
+          localDirs.delete(canonicalDir);
+          continue;
+        }
+        const listing = await ctx.list(diskDir);
+        if (listing.files.length > 0 || listing.folders.length > 0) {
+          blockParentsOf(canonicalDir);
+          continue;
+        }
+
+        this.markSyncWrite(diskDir);
+        await ctx.rmdir(diskDir);
+        this.markSyncWrite(diskDir);
+        localDirs.delete(canonicalDir);
+        cleanedCount++;
+      } catch (err: unknown) {
+        if (err instanceof BridgeDeadlockError || err instanceof QueueCancelledError) {
+          throw err;
+        }
+        blockParentsOf(canonicalDir);
+        if (ctx.isCurrent()) {
+          const detail = sanitizeErrorMessage(err instanceof Error ? err.message : String(err));
+          this.addLog("warn", t("engine.cleanEmptyLocalDirFailed", { path: canonicalDir, detail }));
+        }
+      }
+    }
+
+    if (cleanedCount > 0 && ctx.isCurrent()) {
+      this.addLog("info", t("engine.cleanedEmptyLocalDirs", { count: cleanedCount }));
+    }
+    return cleanedCount;
+  }
+
+  /**
+   * Best-effort remote empty directory cleanup with two layers of data-loss defense:
+   * 1. Computes emptiness strictly against the RAW unfiltered remote tree (protecting files
+   *    excluded by `localIgnoredPatterns`, `ignoredPatterns`, `maxFileSizeMB`, or case collisions).
+   * 2. Walks bottom-up by depth and performs a real-time `checkDirectoryEmpty(dir)` (`list&limit=1`)
+   *    right before calling Baidu's recursive `deleteFiles` to eliminate cross-device TOCTOU races.
+   */
+  private async cleanupEmptyRemoteDirs(params: {
+    cleanBase: string;
+    rawRemoteFilePaths: Set<string>;
+    rawRemoteDirs: Map<string, string>;
+    remoteDirCaseCollisions: Set<string>;
+    localDirs: Set<string>;
+    succeededRemoteDeletes: Set<string>;
+    uploadedRemotePaths: Set<string>;
+    taintedRemoteDirs: Set<string>;
+    settings: BaiduSyncSettings;
+    ctx: SyncRunContext;
+  }): Promise<number> {
+    const {
+      cleanBase,
+      rawRemoteFilePaths,
+      rawRemoteDirs,
+      remoteDirCaseCollisions,
+      localDirs,
+      succeededRemoteDeletes,
+      uploadedRemotePaths,
+      taintedRemoteDirs,
+      settings,
+      ctx
+    } = params;
+
+    // 1. Build effective set of files still expected on remote after Phases 1-3
+    const remainingRemoteFiles = new Set<string>(rawRemoteFilePaths);
+    for (const delPath of succeededRemoteDeletes) {
+      remainingRemoteFiles.delete(delPath);
+    }
+    for (const upPath of uploadedRemotePaths) {
+      remainingRemoteFiles.add(upPath);
+    }
+
+    // 2. Mark every directory that is non-empty, present locally, tainted, or case-collided
+    const nonRemovableDirs = new Set<string>();
+    const markDirAndAncestorsNonRemovable = (relDir: string) => {
+      nonRemovableDirs.add(relDir);
+      for (const anc of getStrictAncestorDirs(relDir)) {
+        nonRemovableDirs.add(anc);
+      }
+    };
+
+    for (const filePath of remainingRemoteFiles) {
+      for (const anc of getStrictAncestorDirs(filePath)) {
+        nonRemovableDirs.add(anc);
+      }
+    }
+    for (const localDir of localDirs) {
+      markDirAndAncestorsNonRemovable(localDir);
+    }
+    for (const tainted of taintedRemoteDirs) {
+      markDirAndAncestorsNonRemovable(tainted);
+    }
+    for (const collided of remoteDirCaseCollisions) {
+      markDirAndAncestorsNonRemovable(collided);
+    }
+
+    // 3. Collect all known remote directories (raw dirs unioned with ancestors of deleted remote files)
+    const allKnownRemoteDirs = new Map<string, string>(rawRemoteDirs);
+    for (const delPath of succeededRemoteDeletes) {
+      for (const anc of getStrictAncestorDirs(delPath)) {
+        if (!allKnownRemoteDirs.has(anc)) {
+          allKnownRemoteDirs.set(anc, `${cleanBase}/${anc}`);
+        }
+      }
+    }
+
+    if (allKnownRemoteDirs.size === 0) {
+      return 0;
+    }
+
+    // Any protected/ignored remote directory also protects all of its ancestors from unnecessary probes
+    for (const relDir of allKnownRemoteDirs.keys()) {
+      if (nonRemovableDirs.has(relDir) || this.isProtectedDirectory(relDir)) {
+        markDirAndAncestorsNonRemovable(relDir);
+      }
+    }
+
+    // 4. Bucket eligible candidate empty directories by depth (deepest first)
+    const byDepth = new Map<number, Array<{ relDir: string; remotePath: string }>>();
+    let maxDepth = 0;
+    for (const [relDir, remotePath] of allKnownRemoteDirs.entries()) {
+      if (nonRemovableDirs.has(relDir)) {
+        continue;
+      }
+      const depth = relDir.split("/").length;
+      if (depth > maxDepth) {
+        maxDepth = depth;
+      }
+      const bucket = byDepth.get(depth);
+      if (bucket) {
+        bucket.push({ relDir, remotePath });
+      } else {
+        byDepth.set(depth, [{ relDir, remotePath }]);
+      }
+    }
+
+    if (maxDepth === 0) {
+      return 0;
+    }
+
+    const probeConcurrency = Math.max(
+      1,
+      Math.min(MAX_BFS_CONCURRENCY, Math.floor(settings.concurrency || 3))
+    );
+    const blockedAncestors = new Set<string>();
+    const blockParentsOf = (relDir: string) => {
+      for (const anc of getStrictAncestorDirs(relDir)) {
+        blockedAncestors.add(anc);
+      }
+    };
+
+    let cleanedCount = 0;
+
+    for (let depth = maxDepth; depth >= 1; depth--) {
+      if (!ctx.isCurrent() || ctx.bridgeDead) {
+        break;
+      }
+      const bucket = byDepth.get(depth);
+      if (!bucket || bucket.length === 0) {
+        continue;
+      }
+
+      const activeCandidates = bucket.filter((c) => !blockedAncestors.has(c.relDir));
+      if (activeCandidates.length === 0) {
+        continue;
+      }
+
+      const verifiedEmpty: Array<{ relDir: string; remotePath: string }> = [];
+      const probeQueue = new AsyncQueue(probeConcurrency);
+
+      const probeTasks = activeCandidates.map((candidate) =>
+        probeQueue.add(async () => {
+          if (!ctx.isCurrent() || ctx.bridgeDead) {
+            return;
+          }
+          try {
+            const status = await this.client.checkDirectoryEmpty(candidate.remotePath);
+            if (!ctx.isCurrent()) {
+              return;
+            }
+            if (status === "empty") {
+              verifiedEmpty.push(candidate);
+            } else if (status === "non-empty") {
+              blockParentsOf(candidate.relDir);
+            }
+            // status === "missing": already removed remotely; neither delete nor block parent
+          } catch (err: unknown) {
+            blockParentsOf(candidate.relDir);
+            if (ctx.isCurrent()) {
+              const detail = sanitizeErrorMessage(err instanceof Error ? err.message : String(err));
+              this.addLog(
+                "warn",
+                t("engine.cleanEmptyRemoteDirFailed", { path: candidate.relDir, detail })
+              );
+            }
+          }
+        })
+      );
+
+      await Promise.all(probeTasks);
+
+      if (verifiedEmpty.length === 0 || !ctx.isCurrent() || ctx.bridgeDead) {
+        continue;
+      }
+
+      for (let i = 0; i < verifiedEmpty.length; i += DELETE_BATCH_SIZE) {
+        if (!ctx.isCurrent() || ctx.bridgeDead) {
+          break;
+        }
+        const chunk = verifiedEmpty.slice(i, i + DELETE_BATCH_SIZE);
+        try {
+          await this.client.deleteFiles(chunk.map((c) => c.remotePath));
+          if (!ctx.isCurrent()) {
+            break;
+          }
+          cleanedCount += chunk.length;
+        } catch (err: unknown) {
+          for (const c of chunk) {
+            blockParentsOf(c.relDir);
+          }
+          if (ctx.isCurrent()) {
+            const detail = sanitizeErrorMessage(err instanceof Error ? err.message : String(err));
+            this.addLog(
+              "warn",
+              t("engine.cleanEmptyRemoteDirFailed", {
+                path: chunk.map((c) => c.relDir).join(", "),
+                detail
+              })
+            );
+          }
+        }
+      }
+    }
+
+    if (cleanedCount > 0 && ctx.isCurrent()) {
+      this.addLog("info", t("engine.cleanedEmptyRemoteDirs", { count: cleanedCount }));
+    }
+    return cleanedCount;
+  }
+
   private async scanLocalFiles(
     ctx: SyncRunContext,
     settings: BaiduSyncSettings
   ): Promise<Map<string, LocalFileInfo>> {
+    const { files } = await this.scanLocalVault(ctx, settings);
+    return files;
+  }
+
+  private async scanLocalVault(
+    ctx: SyncRunContext,
+    settings: BaiduSyncSettings
+  ): Promise<{ files: Map<string, LocalFileInfo>; dirs: Set<string> }> {
     const result = new Map<string, LocalFileInfo>();
+    const dirs = new Set<string>();
     const visitedDirs = new Set<string>();
 
     const scanDirectory = async (dir: string) => {
@@ -2430,12 +2931,23 @@ export class SyncEngine {
             mtime: stat.mtime,
             size: stat.size
           });
+          for (const anc of getStrictAncestorDirs(canonicalKey)) {
+            dirs.add(anc);
+          }
         }
       }
 
       for (const folder of list.folders) {
         if (this.filter.shouldIgnore(folder, true)) {
           continue;
+        }
+        const canonicalDir = folder
+          .replace(/\\/g, "/")
+          .replace(/^\/+/, "")
+          .replace(/\/+$/, "")
+          .normalize("NFC");
+        if (canonicalDir) {
+          dirs.add(canonicalDir);
         }
         await scanDirectory(folder);
       }
@@ -2452,10 +2964,11 @@ export class SyncEngine {
       !visitedDirs.has(configDir) &&
       (await ctx.exists(configDir))
     ) {
+      dirs.add(configDir.normalize("NFC"));
       await scanDirectory(configDir);
     }
 
-    return result;
+    return { files: result, dirs };
   }
 
   private async scanRemoteFiles(
@@ -2464,14 +2977,33 @@ export class SyncEngine {
     files: Map<string, RemoteFileInfo>;
     caseCollisions: string[][];
     tombstoneShards: RemoteTombstoneShardRef[];
+    rawRemoteFilePaths: Set<string>;
+    rawRemoteDirs: Map<string, string>;
+    remoteDirCaseCollisions: Set<string>;
   }> {
     const result = new Map<string, RemoteFileInfo>();
     const tombstoneShards: RemoteTombstoneShardRef[] = [];
+    const rawRemoteFilePaths = new Set<string>();
+    const rawRemoteDirs = new Map<string, string>();
     const expectedPrefix = `${cleanBase}/`;
 
-    const items = await this.client.listAll(cleanBase);
+    const { files: rawFiles, dirs: rawDirs } = await this.client.listAllEntries(cleanBase);
 
-    for (const item of items) {
+    for (const dirItem of rawDirs) {
+      const normalizedDirPath = dirItem.path.replace(/\/+$/, "").normalize("NFC");
+      if (!normalizedDirPath.startsWith(expectedPrefix)) {
+        continue;
+      }
+      const relativeDir = normalizedDirPath.slice(expectedPrefix.length).replace(/\/+$/, "");
+      if (!relativeDir) {
+        continue;
+      }
+      if (!rawRemoteDirs.has(relativeDir)) {
+        rawRemoteDirs.set(relativeDir, dirItem.path);
+      }
+    }
+
+    for (const item of rawFiles) {
       if (item.isdir === 1) {
         continue;
       }
@@ -2485,6 +3017,10 @@ export class SyncEngine {
       if (!relativePath) {
         continue;
       }
+
+      // Record EVERY remote file path BEFORE tombstone interception, SyncFilter, or case-collision
+      // stripping so empty-folder detection never falsely deletes folders holding ignored files.
+      rawRemoteFilePaths.add(relativePath);
 
       // Intercept cloud tombstone shards BEFORE SyncFilter (legacy plugin versions ignore
       // `/plugins/baidu-netdisk-sync/` automatically for zero-breakage mixed-version safety).
@@ -2538,6 +3074,33 @@ export class SyncEngine {
       }
     }
 
-    return { files: result, caseCollisions, tombstoneShards };
+    // Also guard case-colliding remote directories from automatic empty-dir deletion
+    const dirCaseGroups = new Map<string, string[]>();
+    for (const dirKey of rawRemoteDirs.keys()) {
+      const lower = dirKey.toLowerCase();
+      const group = dirCaseGroups.get(lower);
+      if (group) {
+        group.push(dirKey);
+      } else {
+        dirCaseGroups.set(lower, [dirKey]);
+      }
+    }
+    const remoteDirCaseCollisions = new Set<string>();
+    for (const group of dirCaseGroups.values()) {
+      if (group.length >= 2) {
+        for (const dirKey of group) {
+          remoteDirCaseCollisions.add(dirKey);
+        }
+      }
+    }
+
+    return {
+      files: result,
+      caseCollisions,
+      tombstoneShards,
+      rawRemoteFilePaths,
+      rawRemoteDirs,
+      remoteDirCaseCollisions
+    };
   }
 }

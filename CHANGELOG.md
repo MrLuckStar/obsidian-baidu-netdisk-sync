@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.1
+
+### Merged from upstream (v1.2.1 / v1.2.2)
+- Baidu client: persist the `errno 20020` (listall unsupported) capability cache and use bounded-parallel BFS directory listing; invalidate the cache when AppKey changes.
+- Sync engine: bidirectional empty-folder cleanup with TOCTOU live probes, protected directories, toggle (`cleanEmptyFolders`) and fault tolerance; remote folders are pruned only after a real-time empty check.
+- The upstream changes were merged into the v1.3.0 phase-helper architecture: empty-folder tracking (trashed local / written local / uploaded remote / tainted ancestors) is carried in the run state and fed through the existing phase helpers.
+
 ## 1.3.0
 
 ### Security

@@ -3,7 +3,12 @@ import { BaiduSyncSettings, DEFAULT_SETTINGS } from "./settings/settings";
 import { CredentialStore, SECRET_FIELDS } from "./settings/credentials";
 import { BaiduSyncSettingTab } from "./settings/settingsTab";
 import { BaiduOAuthManager } from "./baidu/oauth";
-import { BaiduClient } from "./baidu/client";
+import {
+  BaiduClient,
+  LISTALL_UNSUPPORTED_TTL_MS,
+  buildListallCacheKey,
+  pruneListallUnsupportedCache
+} from "./baidu/client";
 import { HttpRequestFn, HttpRequestParam, HttpResponse } from "./baidu/types";
 import { ManifestManager } from "./sync/manifest";
 import { TombstoneManager, generateDeviceId, isValidDeviceId } from "./sync/tombstone";
@@ -113,6 +118,27 @@ export default class BaiduSyncPlugin extends Plugin {
         : undefined,
       list: (dir: string) => this.app.vault.adapter.list(dir),
       mkdir: (path: string) => this.app.vault.adapter.mkdir(path),
+      rmdir: async (path: string) => {
+        try {
+          await this.app.vault.adapter.rmdir(path, false);
+        } catch (err: unknown) {
+          // Obsidian Desktop's FileSystemAdapter.rmdir(path, false) delegates to Node's
+          // fs.promises.rm(p, { recursive: false }), which always throws ERR_FS_EISDIR on dirs.
+          const msg = err instanceof Error ? err.message : String(err);
+          const errCode =
+            typeof err === "object" && err !== null && "code" in err
+              ? String((err as { code?: unknown }).code)
+              : "";
+          if (!msg.includes("EISDIR") && errCode !== "EISDIR" && errCode !== "ERR_FS_EISDIR") {
+            throw err;
+          }
+          const listing = await this.app.vault.adapter.list(path);
+          if (listing.files.length > 0 || listing.folders.length > 0) {
+            throw new Error(`Directory is not empty: ${path}`);
+          }
+          await this.app.vault.adapter.rmdir(path, true);
+        }
+      },
       readBinary: (path: string) => this.app.vault.adapter.readBinary(path),
       writeBinary: (path: string, data: ArrayBuffer) => this.app.vault.adapter.writeBinary(path, data),
       trashFile: async (path: string) => {
@@ -126,8 +152,30 @@ export default class BaiduSyncPlugin extends Plugin {
     };
 
     let warnSink: ((msg: string) => void) | undefined;
+    let infoSink: ((msg: string) => void) | undefined;
     this.client = new BaiduClient(this.oauth, obsidianHttpRequest, {
-      onWarn: (msg) => warnSink?.(msg)
+      onWarn: (msg) => warnSink?.(msg),
+      onInfo: (msg) => infoSink?.(msg),
+      getConcurrency: () => this.settings.concurrency,
+      isListallUnsupported: (cleanPath: string) => {
+        const cache = this.settings.listallUnsupportedCache;
+        if (!cache) return false;
+        const key = buildListallCacheKey(this.settings.appKey, cleanPath);
+        const ts = cache[key];
+        return typeof ts === "number" && Number.isFinite(ts) && Date.now() - ts < LISTALL_UNSUPPORTED_TTL_MS;
+      },
+      markListallUnsupported: async (cleanPath: string) => {
+        const now = Date.now();
+        const key = buildListallCacheKey(this.settings.appKey, cleanPath);
+        this.settings.listallUnsupportedCache = pruneListallUnsupportedCache(
+          {
+            ...(this.settings.listallUnsupportedCache ?? {}),
+            [key]: now
+          },
+          now
+        );
+        await this.saveData(this.settings);
+      }
     });
 
     this.engine = new SyncEngine(
@@ -143,6 +191,7 @@ export default class BaiduSyncPlugin extends Plugin {
       { tombstones: this.tombstoneMgr }
     );
     warnSink = (msg) => this.engine.addLog("warn", msg);
+    infoSink = (msg) => this.engine.addLog("info", msg);
 
     // Setup Status Bar (Desktop)
     const statusBarItem = this.addStatusBarItem();
@@ -288,7 +337,8 @@ export default class BaiduSyncPlugin extends Plugin {
     const loaded = (await this.loadData()) as Partial<BaiduSyncSettings> | null;
     this.settings = {
       ...DEFAULT_SETTINGS,
-      ...(loaded ?? {})
+      ...(loaded ?? {}),
+      listallUnsupportedCache: pruneListallUnsupportedCache(loaded?.listallUnsupportedCache)
     };
 
     // v1.2.0 and earlier stored credentials in plaintext inside data.json.
@@ -405,7 +455,8 @@ export default class BaiduSyncPlugin extends Plugin {
       ) {
         return;
       }
-      if (this.engine.shouldIgnore(file.path)) return;
+      const isDir = !(file instanceof TFile);
+      if (this.engine.shouldIgnore(file.path, isDir)) return;
       if (this.engine.wasRecentlyWrittenBySync(file.path)) return;
 
       if (this.engine.isSyncing()) {

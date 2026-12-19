@@ -55,7 +55,11 @@ export class BaiduSyncSettingTab extends PluginSettingTab {
           .setPlaceholder(t("settings.appKey.placeholder"))
           .setValue(this.plugin.settings.appKey)
           .onChange((value) => {
-            this.plugin.settings.appKey = value.trim();
+            const trimmed = value.trim();
+            if (trimmed !== this.plugin.settings.appKey) {
+              this.plugin.settings.appKey = trimmed;
+              this.plugin.client.clearListallUnsupportedCache();
+            }
             this.plugin.scheduleSettingsSave();
           })
       );
@@ -118,6 +122,7 @@ export class BaiduSyncSettingTab extends PluginSettingTab {
               btn.setDisabled(true);
               btn.setButtonText(t("settings.authCode.exchangingBtn"));
               await this.plugin.oauth.exchangeCodeForToken(authCodeInput);
+              this.plugin.client.clearListallUnsupportedCache();
               new Notice(t("settings.authCode.successNotice"));
               this.renderSettings();
             } catch (err: unknown) {
@@ -223,6 +228,18 @@ export class BaiduSyncSettingTab extends PluginSettingTab {
           .setValue(this.plugin.settings.syncThemes)
           .onChange(async (val) => {
             this.plugin.settings.syncThemes = val;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName(t("settings.cleanEmptyFolders.name"))
+      .setDesc(t("settings.cleanEmptyFolders.desc"))
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.cleanEmptyFolders !== false)
+          .onChange(async (val) => {
+            this.plugin.settings.cleanEmptyFolders = val;
             await this.plugin.saveSettings();
           })
       );

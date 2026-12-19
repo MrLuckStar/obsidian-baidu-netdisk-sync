@@ -36,7 +36,13 @@ import {
   isEncrypted
 } from "../src/crypto/e2ee";
 import { BaiduOAuthManager } from "../src/baidu/oauth";
-import { BaiduClient } from "../src/baidu/client";
+import {
+  BaiduClient,
+  LISTALL_UNSUPPORTED_TTL_MS,
+  MAX_BFS_CONCURRENCY,
+  buildListallCacheKey,
+  pruneListallUnsupportedCache
+} from "../src/baidu/client";
 import { BaiduUploader } from "../src/baidu/uploader";
 import { BaiduDownloader } from "../src/baidu/downloader";
 import {
@@ -91,14 +97,18 @@ function createMemoryVault(configDir = ".obsidian") {
 
   const bridge: VaultSyncBridge & ManifestStorageAdapter & {
     files: typeof files;
+    folders: typeof folders;
     trashed: string[];
+    rmdirs: string[];
     listCalls: string[];
     seedFile: (path: string, content: string | ArrayBuffer, mtime?: number) => void;
     readText: (path: string) => string;
   } = {
     configDir,
     files,
+    folders,
     trashed,
+    rmdirs: [],
     listCalls: [],
     seedFile(path: string, content: string | ArrayBuffer, mtime = Date.now()) {
       ensureParentFolders(path);
@@ -148,6 +158,25 @@ function createMemoryVault(configDir = ".obsidian") {
     },
     async mkdir(path: string): Promise<void> {
       folders.add(path);
+    },
+    async rmdir(path: string): Promise<void> {
+      const clean = path.replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/+$/, "");
+      if (!folders.has(clean)) {
+        throw new Error(`ENOENT: no such directory '${clean}'`);
+      }
+      const prefix = `${clean}/`;
+      for (const f of files.keys()) {
+        if (f.startsWith(prefix)) {
+          throw new Error(`ENOTEMPTY: directory not empty '${clean}'`);
+        }
+      }
+      for (const d of folders) {
+        if (d.startsWith(prefix)) {
+          throw new Error(`ENOTEMPTY: directory not empty '${clean}'`);
+        }
+      }
+      folders.delete(clean);
+      bridge.rmdirs.push(clean);
     },
     async readBinary(path: string): Promise<ArrayBuffer> {
       const f = files.get(path);
@@ -3369,6 +3398,922 @@ async function testStaleDeviceDeletionDefenseSuite() {
   console.log("   All 3-layer stale-device deletion defense tests passed!");
 }
 
+async function testListallPersistenceAndParallelBfsSuite() {
+  console.log("-> Testing persisted listall 20020 capability cache, info-only logging, invalidation, & bounded-parallel BFS...");
+
+  const makeSettings = (overrides: Partial<BaiduSyncSettings> = {}): BaiduSyncSettings => ({
+    ...DEFAULT_SETTINGS,
+    appKey: "app-key-1",
+    appSecret: "app-secret-1",
+    accessToken: "VALID_TOK",
+    refreshToken: "REF",
+    tokenExpiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000,
+    listallUnsupportedCache: {},
+    ...overrides
+  });
+
+  // 1. First 20020 logs info once (never warn), persists across client restarts, and silences future calls
+  {
+    let settings = makeSettings();
+    let listallCalls = 0;
+    let bfsCalls = 0;
+    const warns: string[] = [];
+    const infos: string[] = [];
+
+    const mockHttp: HttpRequestFn = async (param) => {
+      if (param.url.includes("method=listall")) {
+        listallCalls++;
+        if (param.url.includes(encodeURIComponent("/apps/supported_app"))) {
+          return makeJsonResponse({
+            errno: 0,
+            has_more: 0,
+            list: [
+              {
+                fs_id: "2001",
+                path: "/apps/supported_app/ok.md",
+                server_filename: "ok.md",
+                size: 10,
+                isdir: 0,
+                server_mtime: 1700000000,
+                server_ctime: 1700000000,
+                md5: "okmd5"
+              }
+            ]
+          });
+        }
+        return makeJsonResponse({ errno: 20020, show_msg: "该路径不在允许的访问范围内" });
+      }
+      if (param.url.includes("method=list&")) {
+        bfsCalls++;
+        return makeJsonResponse({
+          errno: 0,
+          list: [
+            {
+              fs_id: "1001",
+              path: "/apps/obsidian_vault/note.md",
+              server_filename: "note.md",
+              size: 42,
+              isdir: 0,
+              server_mtime: 1700000000,
+              server_ctime: 1700000000,
+              md5: "m1"
+            }
+          ]
+        });
+      }
+      if (param.url.includes("openapi.baidu.com/oauth/2.0/token")) {
+        return makeJsonResponse({
+          access_token: "FRESH_TOK",
+          refresh_token: "FRESH_REF",
+          expires_in: 2592000
+        });
+      }
+      throw new Error(`Unexpected URL: ${param.url}`);
+    };
+
+    const makeClient = () => {
+      const oauth = new BaiduOAuthManager(() => settings, async (s) => { settings = s; }, mockHttp);
+      const client = new BaiduClient(oauth, mockHttp, {
+        delayFn: zeroDelay,
+        onWarn: (msg) => warns.push(msg),
+        onInfo: (msg) => infos.push(msg),
+        getConcurrency: () => settings.concurrency,
+        isListallUnsupported: (cleanPath) => {
+          const key = buildListallCacheKey(settings.appKey, cleanPath);
+          const ts = settings.listallUnsupportedCache[key];
+          return typeof ts === "number" && Number.isFinite(ts) && Date.now() - ts < LISTALL_UNSUPPORTED_TTL_MS;
+        },
+        markListallUnsupported: async (cleanPath) => {
+          const now = Date.now();
+          const key = buildListallCacheKey(settings.appKey, cleanPath);
+          settings.listallUnsupportedCache = pruneListallUnsupportedCache(
+            { ...settings.listallUnsupportedCache, [key]: now },
+            now
+          );
+        }
+      });
+      return { oauth, client };
+    };
+
+    // Session 1: first sync detects 20020, falls back to BFS, logs 1 info (0 warns), persists cache
+    const session1 = makeClient();
+    const items1 = await session1.client.listAll("/apps/obsidian_vault");
+    assert.strictEqual(items1.length, 1);
+    assert.strictEqual(listallCalls, 1);
+    assert.strictEqual(bfsCalls, 1);
+    assert.strictEqual(warns.length, 0, "errno 20020 scope fallback must NOT emit warn");
+    assert.strictEqual(infos.length, 1, "errno 20020 scope fallback must emit exactly one info log");
+    const persistedKey = buildListallCacheKey("app-key-1", "/apps/obsidian_vault");
+    assert.ok(typeof settings.listallUnsupportedCache[persistedKey] === "number", "Cache entry must be persisted");
+
+    // Session 2 (simulated Obsidian restart with brand-new BaiduClient): skips listall silently!
+    const session2 = makeClient();
+    const items2 = await session2.client.listAll("/apps/obsidian_vault/");
+    assert.strictEqual(items2.length, 1);
+    assert.strictEqual(listallCalls, 1, "Restarted client must reuse persisted 20020 cache without re-probing listall");
+    assert.strictEqual(bfsCalls, 2);
+    assert.strictEqual(warns.length, 0);
+    assert.strictEqual(infos.length, 1, "Restarted client must remain completely silent on cached 20020 fallback");
+
+    // Switching to another remoteBasePath probes listall cleanly and succeeds without BFS
+    const itemsSupported = await session2.client.listAll("/apps/supported_app");
+    assert.strictEqual(itemsSupported.length, 1);
+    assert.strictEqual(listallCalls, 2);
+    assert.strictEqual(bfsCalls, 2);
+
+    // Changing appKey misses cache and re-probes listall
+    settings.appKey = "app-key-2";
+    const session3 = makeClient();
+    await session3.client.listAll("/apps/obsidian_vault");
+    assert.strictEqual(listallCalls, 3, "New appKey must re-probe listall");
+    assert.strictEqual(infos.length, 2);
+
+    // Expiring cache TTL causes automatic re-probe
+    const key2 = buildListallCacheKey("app-key-2", "/apps/obsidian_vault");
+    settings.listallUnsupportedCache[key2] = Date.now() - LISTALL_UNSUPPORTED_TTL_MS - 1000;
+    const session4 = makeClient();
+    await session4.client.listAll("/apps/obsidian_vault");
+    assert.strictEqual(listallCalls, 4, "Expired cache entry must re-probe listall");
+
+    // OAuth re-authorization wipes persisted listallUnsupportedCache
+    assert.ok(Object.keys(settings.listallUnsupportedCache).length > 0);
+    await session4.oauth.exchangeCodeForToken("NEW_AUTH_CODE");
+    assert.deepStrictEqual(
+      settings.listallUnsupportedCache,
+      {},
+      "OAuth re-authorization must clear persisted listall capability cache"
+    );
+  }
+
+  // 2. When BOTH listall and BFS return 20020 (truly forbidden path), do NOT pollute cache or log info
+  {
+    let settings = makeSettings();
+    let markCalls = 0;
+    const infos: string[] = [];
+    const warns: string[] = [];
+    const mockHttp: HttpRequestFn = async () => makeJsonResponse({ errno: 20020, show_msg: "denied" });
+    const oauth = new BaiduOAuthManager(() => settings, async (s) => { settings = s; }, mockHttp);
+    const client = new BaiduClient(oauth, mockHttp, {
+      delayFn: zeroDelay,
+      onInfo: (m) => infos.push(m),
+      onWarn: (m) => warns.push(m),
+      markListallUnsupported: () => { markCalls++; }
+    });
+    await assert.rejects(() => client.listAll("/apps/forbidden"), /20020/);
+    assert.strictEqual(markCalls, 0, "Failed BFS must not persist listall fallback cache");
+    assert.strictEqual(infos.length, 0, "Failed BFS must not emit misleading info fallback log");
+    assert.strictEqual(warns.length, 0);
+  }
+
+  // 3. Non-20020 transient listall failure keeps warn log and is NOT persisted
+  {
+    let settings = makeSettings();
+    let listallCalls = 0;
+    let markCalls = 0;
+    const warns: string[] = [];
+    const infos: string[] = [];
+    const mockHttp: HttpRequestFn = async (param) => {
+      if (param.url.includes("method=listall")) {
+        listallCalls++;
+        if (listallCalls === 1) {
+          return makeJsonResponse({ errno: 2 });
+        }
+        return makeJsonResponse({ errno: 0, has_more: 0, list: [] });
+      }
+      return makeJsonResponse({ errno: 0, list: [] });
+    };
+    const oauth = new BaiduOAuthManager(() => settings, async (s) => { settings = s; }, mockHttp);
+    const client = new BaiduClient(oauth, mockHttp, {
+      delayFn: zeroDelay,
+      onWarn: (m) => warns.push(m),
+      onInfo: (m) => infos.push(m),
+      markListallUnsupported: () => { markCalls++; }
+    });
+    await client.listAll("/apps/transient");
+    assert.strictEqual(warns.length, 1, "Non-20020 listall fallback must still emit warn");
+    assert.strictEqual(infos.length, 0);
+    assert.strictEqual(markCalls, 0, "Non-20020 transient failure must not be persisted");
+    await client.listAll("/apps/transient");
+    assert.strictEqual(listallCalls, 2, "Next call must retry listall after transient failure");
+  }
+
+  // 4. Cache pruning drops expired entries and caps size to maxEntries
+  {
+    const now = 10_000_000_000;
+    const raw: Record<string, number> = {
+      expired: now - LISTALL_UNSUPPORTED_TTL_MS - 1,
+      invalid: -5
+    };
+    for (let i = 0; i < 25; i++) {
+      raw[`k::/apps/v${i}`] = now - (25 - i) * 1000;
+    }
+    const pruned = pruneListallUnsupportedCache(raw, now, 20);
+    assert.strictEqual(Object.keys(pruned).length, 20, "Pruned cache must cap at maxEntries");
+    assert.strictEqual("expired" in pruned, false);
+    assert.strictEqual("invalid" in pruned, false);
+    assert.strictEqual("k::/apps/v24" in pruned, true, "Newest entries must be retained");
+    assert.strictEqual("k::/apps/v0" in pruned, false, "Oldest entries beyond cap must be evicted");
+  }
+
+  // 5. Bounded-parallel BFS respects MAX_BFS_CONCURRENCY (<= 3), concurrency=1 serial mode, & fail-fast
+  {
+    let settings = makeSettings({ concurrency: 5 });
+    const tree: Record<string, Array<{ fs_id: string; path: string; server_filename: string; size: number; isdir: 0 | 1; server_mtime: number; server_ctime: number }>> = {
+      "/apps/tree": [
+        { fs_id: "d1", path: "/apps/tree/d1", server_filename: "d1", size: 0, isdir: 1, server_mtime: 1, server_ctime: 1 },
+        { fs_id: "d2", path: "/apps/tree/d2", server_filename: "d2", size: 0, isdir: 1, server_mtime: 1, server_ctime: 1 },
+        { fs_id: "d3", path: "/apps/tree/d3", server_filename: "d3", size: 0, isdir: 1, server_mtime: 1, server_ctime: 1 },
+        { fs_id: "d4", path: "/apps/tree/d4", server_filename: "d4", size: 0, isdir: 1, server_mtime: 1, server_ctime: 1 },
+        { fs_id: "d5", path: "/apps/tree/d5", server_filename: "d5", size: 0, isdir: 1, server_mtime: 1, server_ctime: 1 },
+        { fs_id: "f0", path: "/apps/tree/root.md", server_filename: "root.md", size: 1, isdir: 0, server_mtime: 1, server_ctime: 1 }
+      ],
+      "/apps/tree/d1": [
+        { fs_id: "d1a", path: "/apps/tree/d1/sub", server_filename: "sub", size: 0, isdir: 1, server_mtime: 1, server_ctime: 1 },
+        { fs_id: "f1", path: "/apps/tree/d1/a.md", server_filename: "a.md", size: 1, isdir: 0, server_mtime: 1, server_ctime: 1 }
+      ],
+      "/apps/tree/d1/sub": [
+        { fs_id: "f1a", path: "/apps/tree/d1/sub/deep.md", server_filename: "deep.md", size: 1, isdir: 0, server_mtime: 1, server_ctime: 1 }
+      ],
+      "/apps/tree/d2": [{ fs_id: "f2", path: "/apps/tree/d2/b.md", server_filename: "b.md", size: 1, isdir: 0, server_mtime: 1, server_ctime: 1 }],
+      "/apps/tree/d3": [{ fs_id: "f3", path: "/apps/tree/d3/c.md", server_filename: "c.md", size: 1, isdir: 0, server_mtime: 1, server_ctime: 1 }],
+      "/apps/tree/d4": [{ fs_id: "f4", path: "/apps/tree/d4/d.md", server_filename: "d.md", size: 1, isdir: 0, server_mtime: 1, server_ctime: 1 }],
+      "/apps/tree/d5": [{ fs_id: "f5", path: "/apps/tree/d5/e.md", server_filename: "e.md", size: 1, isdir: 0, server_mtime: 1, server_ctime: 1 }]
+    };
+
+    let inFlight = 0;
+    let peakInFlight = 0;
+    let failSubdir = false;
+    const mockHttp: HttpRequestFn = async (param) => {
+      if (param.url.includes("method=listall")) {
+        return makeJsonResponse({ errno: 20020 });
+      }
+      const match = param.url.match(/dir=([^&]+)/);
+      const dir = match ? decodeURIComponent(match[1]) : "";
+      inFlight++;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 10));
+      inFlight--;
+      if (failSubdir && dir === "/apps/tree/d3") {
+        return makeJsonResponse({ errno: -9 });
+      }
+      return makeJsonResponse({ errno: 0, list: tree[dir] ?? [] });
+    };
+
+    const oauth = new BaiduOAuthManager(() => settings, async (s) => { settings = s; }, mockHttp);
+    const parallelClient = new BaiduClient(oauth, mockHttp, {
+      delayFn: zeroDelay,
+      getConcurrency: () => settings.concurrency
+    });
+    const allItems = await parallelClient.listAll("/apps/tree");
+    assert.strictEqual(allItems.length, 7, "Parallel BFS must discover every nested file");
+    assert.ok(peakInFlight >= 2, `Expected true parallel BFS, got peak=${peakInFlight}`);
+    assert.ok(
+      peakInFlight <= MAX_BFS_CONCURRENCY,
+      `BFS concurrency must be capped at ${MAX_BFS_CONCURRENCY}, got peak=${peakInFlight}`
+    );
+
+    // Concurrency = 1 must execute strictly serially
+    inFlight = 0;
+    peakInFlight = 0;
+    settings.concurrency = 1;
+    const serialItems = await parallelClient.listAll("/apps/tree");
+    assert.strictEqual(serialItems.length, 7);
+    assert.strictEqual(peakInFlight, 1, "concurrency=1 must scan strictly 1 directory at a time");
+
+    // Fail-fast on mid-BFS subdir error
+    settings.concurrency = 3;
+    failSubdir = true;
+    await assert.rejects(() => parallelClient.listAll("/apps/tree"), /-9/, "Parallel BFS must reject on mid-traversal subdir error");
+  }
+
+  console.log("   All listall persistence & bounded-parallel BFS tests passed!");
+}
+
+async function testEmptyFolderCleanupSuite() {
+  console.log("-> Testing Issue #3 bidirectional empty folder cleanup (nested remote/local, two-step, ignored-file safety, TOCTOU live probe, protected dirs, toggle & fault tolerance)...");
+  const basePath = "/apps/empty_test";
+
+  const makeSettings = (overrides: Partial<BaiduSyncSettings> = {}): BaiduSyncSettings => ({
+    ...DEFAULT_SETTINGS,
+    appKey: "k",
+    appSecret: "s",
+    accessToken: "valid_tok",
+    refreshToken: "ref_tok",
+    tokenExpiresAt: Date.now() + 7 * 86400_000,
+    remoteBasePath: basePath,
+    syncObsidianConfig: false,
+    syncPlugins: false,
+    syncThemes: false,
+    cleanEmptyFolders: true,
+    enableE2EE: false,
+    deviceId: "dev-aabbccddeeff001122334455",
+    ...overrides
+  });
+
+  /**
+   * Stateful in-memory Baidu Netdisk server simulator supporting files, directories,
+   * both `listall` and BFS `list`, `limit=1` directory empty probes, uploads, and
+   * authentic recursive `opera=delete` (so any accidental delete on a non-empty dir
+   * immediately wipes its children and causes test assertions to catch it!).
+   */
+  function createRemoteServer(options: { forceBfs?: boolean } = {}) {
+    const remoteFiles = new Map<string, { data: ArrayBuffer; fsId: string; mtimeSec: number; md5: string }>();
+    const remoteDirs = new Set<string>([basePath]);
+    const deletedPathsLog: string[] = [];
+    const probePathsLog: string[] = [];
+    let fsIdSeq = 1000;
+    let onBeforeProbe: ((dir: string) => void) | null = null;
+    let failProbeForDir: string | null = null;
+    let failDeleteForDir: string | null = null;
+
+    const ensureRemoteParents = (fullPath: string) => {
+      const clean = fullPath.replace(/\/+$/, "");
+      const parts = clean.split("/").filter(Boolean);
+      let cur = "";
+      for (let i = 0; i < parts.length - 1; i++) {
+        cur += `/${parts[i]}`;
+        if (cur === basePath || cur.startsWith(`${basePath}/`)) {
+          remoteDirs.add(cur);
+        }
+      }
+    };
+
+    const seedRemoteFile = (relPath: string, content: string, mtimeSec = Math.floor(Date.now() / 1000)) => {
+      const fullPath = `${basePath}/${relPath}`;
+      ensureRemoteParents(fullPath);
+      const data = new TextEncoder().encode(content).slice().buffer;
+      const fsId = String(++fsIdSeq);
+      remoteFiles.set(fullPath, { data, fsId, mtimeSec, md5: md5(data) });
+      return fsId;
+    };
+
+    const seedRemoteDir = (relDir: string) => {
+      const fullPath = `${basePath}/${relDir.replace(/^\/+|\/+$/g, "")}`;
+      ensureRemoteParents(fullPath);
+      remoteDirs.add(fullPath);
+    };
+
+    const buildDirectChildren = (dir: string) => {
+      const prefix = `${dir.replace(/\/+$/, "")}/`;
+      const items: Array<{
+        fs_id: string;
+        path: string;
+        server_filename: string;
+        size: number;
+        isdir: 0 | 1;
+        server_mtime: number;
+        server_ctime: number;
+        md5?: string;
+      }> = [];
+      for (const d of remoteDirs) {
+        if (!d.startsWith(prefix)) continue;
+        const rest = d.slice(prefix.length);
+        if (rest && !rest.includes("/")) {
+          items.push({
+            fs_id: `dir_${d}`,
+            path: d,
+            server_filename: rest,
+            size: 0,
+            isdir: 1,
+            server_mtime: 1700000000,
+            server_ctime: 1700000000
+          });
+        }
+      }
+      for (const [fPath, meta] of remoteFiles.entries()) {
+        if (!fPath.startsWith(prefix)) continue;
+        const rest = fPath.slice(prefix.length);
+        if (rest && !rest.includes("/")) {
+          items.push({
+            fs_id: meta.fsId,
+            path: fPath,
+            server_filename: rest,
+            size: meta.data.byteLength,
+            isdir: 0,
+            server_mtime: meta.mtimeSec,
+            server_ctime: meta.mtimeSec,
+            md5: meta.md5
+          });
+        }
+      }
+      return items;
+    };
+
+    const uploadStaging = new Map<string, { path: string; chunks: Map<number, ArrayBuffer> }>();
+
+    const mockHttp: HttpRequestFn = async (param) => {
+      if (param.url.includes("method=listall")) {
+        if (options.forceBfs) {
+          return makeJsonResponse({ errno: 20020 });
+        }
+        const prefix = `${basePath}/`;
+        const list: Array<Record<string, unknown>> = [];
+        for (const d of remoteDirs) {
+          if (d.startsWith(prefix)) {
+            list.push({
+              fs_id: `dir_${d}`,
+              path: d,
+              server_filename: d.slice(d.lastIndexOf("/") + 1),
+              size: 0,
+              isdir: 1,
+              server_mtime: 1700000000,
+              server_ctime: 1700000000
+            });
+          }
+        }
+        for (const [fPath, meta] of remoteFiles.entries()) {
+          if (fPath.startsWith(prefix)) {
+            list.push({
+              fs_id: meta.fsId,
+              path: fPath,
+              server_filename: fPath.slice(fPath.lastIndexOf("/") + 1),
+              size: meta.data.byteLength,
+              isdir: 0,
+              server_mtime: meta.mtimeSec,
+              server_ctime: meta.mtimeSec,
+              md5: meta.md5
+            });
+          }
+        }
+        return makeJsonResponse({ errno: 0, list, has_more: 0 });
+      }
+
+      if (param.url.includes("method=list&")) {
+        const dirMatch = param.url.match(/dir=([^&]+)/);
+        const limitMatch = param.url.match(/limit=(\d+)/);
+        const dir = dirMatch ? decodeURIComponent(dirMatch[1]) : "";
+        const limit = limitMatch ? parseInt(limitMatch[1], 10) : 1000;
+        if (limit === 1) {
+          probePathsLog.push(dir);
+          onBeforeProbe?.(dir);
+          if (failProbeForDir === dir) {
+            return makeJsonResponse({ errno: 2, errmsg: "simulated probe error" });
+          }
+        }
+        if (!remoteDirs.has(dir)) {
+          return makeJsonResponse({ errno: -9 });
+        }
+        const children = buildDirectChildren(dir);
+        return makeJsonResponse({ errno: 0, list: children.slice(0, limit) });
+      }
+
+      if (param.url.includes("method=filemetas")) {
+        const fsidsMatch = param.url.match(/fsids=([^&]+)/);
+        const raw = fsidsMatch ? decodeURIComponent(fsidsMatch[1]) : "[]";
+        const wanted = new Set(
+          raw
+            .replace(/^\[|\]$/g, "")
+            .split(",")
+            .map((x) => x.trim())
+            .filter(Boolean)
+        );
+        const list: Array<Record<string, unknown>> = [];
+        for (const [fPath, meta] of remoteFiles.entries()) {
+          if (wanted.has(meta.fsId)) {
+            list.push({
+              fs_id: meta.fsId,
+              path: fPath,
+              server_filename: fPath.slice(fPath.lastIndexOf("/") + 1),
+              size: meta.data.byteLength,
+              isdir: 0,
+              category: 6,
+              md5: meta.md5,
+              dlink: `https://mock.dlink/${meta.fsId}`
+            });
+          }
+        }
+        return makeJsonResponse({ errno: 0, list });
+      }
+
+      if (param.url.startsWith("https://mock.dlink/")) {
+        const id = param.url.replace("https://mock.dlink/", "").split("?")[0];
+        for (const meta of remoteFiles.values()) {
+          if (meta.fsId === id) {
+            return makeBinaryResponse(meta.data.slice(0));
+          }
+        }
+        return makeJsonResponse({ error_code: 31066, error_msg: "not found", request_id: 1 });
+      }
+
+      if (param.url.includes("method=precreate")) {
+        const body = new URLSearchParams(String(param.body || ""));
+        const path = body.get("path") || "";
+        const uploadid = `up_${++fsIdSeq}`;
+        const blockList = JSON.parse(body.get("block_list") || "[]") as string[];
+        uploadStaging.set(uploadid, { path, chunks: new Map() });
+        return makeJsonResponse({
+          errno: 0,
+          path,
+          uploadid,
+          return_type: 1,
+          block_list: blockList.map((_, idx) => idx)
+        });
+      }
+
+      if (param.url.includes("superfile2?method=upload")) {
+        const upMatch = param.url.match(/uploadid=([^&]+)/);
+        const seqMatch = param.url.match(/partseq=(\d+)/);
+        const uploadid = upMatch ? decodeURIComponent(upMatch[1]) : "";
+        const partseq = seqMatch ? parseInt(seqMatch[1], 10) : 0;
+        const entry = uploadStaging.get(uploadid);
+        const rawBuf = param.body as ArrayBuffer;
+        // Extract raw payload from multipart body between \r\n\r\n and trailing \r\n--boundary
+        const bytes = new Uint8Array(rawBuf);
+        const marker = [13, 10, 13, 10];
+        let headerEnd = -1;
+        for (let i = 0; i < bytes.length - 3; i++) {
+          if (
+            bytes[i] === marker[0] &&
+            bytes[i + 1] === marker[1] &&
+            bytes[i + 2] === marker[2] &&
+            bytes[i + 3] === marker[3]
+          ) {
+            headerEnd = i + 4;
+            break;
+          }
+        }
+        let bodyEnd = bytes.length;
+        for (let i = bytes.length - 2; i >= headerEnd; i--) {
+          if (bytes[i] === 13 && bytes[i + 1] === 10 && bytes[i + 2] === 45 && bytes[i + 3] === 45) {
+            bodyEnd = i;
+            break;
+          }
+        }
+        const payload = rawBuf.slice(headerEnd, bodyEnd);
+        entry?.chunks.set(partseq, payload);
+        return makeJsonResponse({ md5: md5(payload) });
+      }
+
+      if (param.url.includes("method=create")) {
+        const body = new URLSearchParams(String(param.body || ""));
+        const path = body.get("path") || "";
+        const uploadid = body.get("uploadid") || "";
+        const staged = uploadStaging.get(uploadid);
+        const chunks = staged ? Array.from(staged.chunks.entries()).sort((a, b) => a[0] - b[0]).map((x) => x[1]) : [];
+        const total = chunks.reduce((acc, b) => acc + b.byteLength, 0);
+        const merged = new Uint8Array(total);
+        let offset = 0;
+        for (const c of chunks) {
+          merged.set(new Uint8Array(c), offset);
+          offset += c.byteLength;
+        }
+        const data = merged.buffer;
+        ensureRemoteParents(path);
+        const fsId = String(++fsIdSeq);
+        const mtimeSec = Math.floor(Date.now() / 1000);
+        const hash = md5(data);
+        remoteFiles.set(path, { data, fsId, mtimeSec, md5: hash });
+        uploadStaging.delete(uploadid);
+        return makeJsonResponse({
+          errno: 0,
+          fs_id: fsId,
+          md5: hash,
+          server_filename: path.slice(path.lastIndexOf("/") + 1),
+          category: 6,
+          path,
+          size: data.byteLength,
+          ctime: mtimeSec,
+          mtime: mtimeSec,
+          isdir: 0
+        });
+      }
+
+      if (param.url.includes("opera=delete")) {
+        const body = new URLSearchParams(String(param.body || ""));
+        const filelist = JSON.parse(body.get("filelist") || "[]") as string[];
+        if (failDeleteForDir && filelist.includes(failDeleteForDir)) {
+          return makeJsonResponse({ errno: 2, errmsg: "simulated delete failure" });
+        }
+        for (const target of filelist) {
+          deletedPathsLog.push(target);
+          if (remoteFiles.has(target)) {
+            remoteFiles.delete(target);
+          }
+          if (remoteDirs.has(target)) {
+            // Authentic recursive deletion (like Baidu Netdisk!)
+            const prefix = `${target}/`;
+            remoteDirs.delete(target);
+            for (const f of Array.from(remoteFiles.keys())) {
+              if (f.startsWith(prefix)) remoteFiles.delete(f);
+            }
+            for (const d of Array.from(remoteDirs)) {
+              if (d.startsWith(prefix)) remoteDirs.delete(d);
+            }
+          }
+        }
+        return makeJsonResponse({ errno: 0, info: filelist.map((p) => ({ errno: 0, path: p })) });
+      }
+
+      throw new Error(`Unexpected mock URL: ${param.url}`);
+    };
+
+    return {
+      remoteFiles,
+      remoteDirs,
+      deletedPathsLog,
+      probePathsLog,
+      seedRemoteFile,
+      seedRemoteDir,
+      mockHttp,
+      setOnBeforeProbe: (fn: ((dir: string) => void) | null) => {
+        onBeforeProbe = fn;
+      },
+      setFailProbeForDir: (dir: string | null) => {
+        failProbeForDir = dir;
+      },
+      setFailDeleteForDir: (dir: string | null) => {
+        failDeleteForDir = dir;
+      }
+    };
+  }
+
+  // 1. BaiduClient.listAllEntries (both listall & BFS) + checkDirectoryEmpty
+  {
+    const srvListall = createRemoteServer({ forceBfs: false });
+    srvListall.seedRemoteFile("DirA/Sub/note.md", "hello");
+    srvListall.seedRemoteDir("EmptyOnly/Leaf");
+
+    let s1 = makeSettings();
+    const c1 = new BaiduClient(
+      new BaiduOAuthManager(() => s1, async (s) => { s1 = s; }, srvListall.mockHttp),
+      srvListall.mockHttp,
+      { delayFn: zeroDelay }
+    );
+    const entries1 = await c1.listAllEntries(basePath);
+    assert.strictEqual(entries1.files.length, 1);
+    assert.strictEqual(entries1.dirs.length, 4, "listall must return all 4 subdirs including empty dirs");
+    assert.strictEqual((await c1.listAll(basePath)).length, 1, "listAll must stay files-only");
+
+    assert.strictEqual(await c1.checkDirectoryEmpty(`${basePath}/EmptyOnly/Leaf`), "empty");
+    assert.strictEqual(await c1.checkDirectoryEmpty(`${basePath}/EmptyOnly`), "non-empty");
+    assert.strictEqual(await c1.checkDirectoryEmpty(`${basePath}/NonExistent`), "missing");
+
+    srvListall.setFailProbeForDir(`${basePath}/EmptyOnly/Leaf`);
+    await assert.rejects(
+      () => c1.checkDirectoryEmpty(`${basePath}/EmptyOnly/Leaf`),
+      /errno: 2/,
+      "checkDirectoryEmpty must fail-closed on API error"
+    );
+
+    const srvBfs = createRemoteServer({ forceBfs: true });
+    srvBfs.seedRemoteFile("DirA/Sub/note.md", "hello");
+    srvBfs.seedRemoteDir("EmptyOnly/Leaf");
+    let s2 = makeSettings();
+    const c2 = new BaiduClient(
+      new BaiduOAuthManager(() => s2, async (s) => { s2 = s; }, srvBfs.mockHttp),
+      srvBfs.mockHttp,
+      { delayFn: zeroDelay }
+    );
+    const entries2 = await c2.listAllEntries(basePath);
+    assert.strictEqual(entries2.files.length, 1);
+    assert.strictEqual(entries2.dirs.length, 4, "BFS fallback must also return all 4 subdirs including empty dirs");
+  }
+
+  // 2. Issue #3 exact case: move files from nested folder OldDir/Sub/ -> NewDir/, delete OldDir locally -> sync
+  {
+    const srv = createRemoteServer({ forceBfs: true });
+    const vault = createMemoryVault();
+    let settings = makeSettings();
+    const oauth = new BaiduOAuthManager(() => settings, async (s) => { settings = s; }, srv.mockHttp);
+    const client = new BaiduClient(oauth, srv.mockHttp, { delayFn: zeroDelay });
+    const manifest = new ManifestManager(vault, ".obsidian/plugins/baidu-netdisk-sync/sync_manifest.json");
+    const engine = new SyncEngine(vault, () => settings, async (s) => { settings = s; }, client, manifest);
+
+    vault.seedFile("OldDir/Sub/note.md", "hello issue 3");
+    const r1 = await engine.startSync();
+    assert.strictEqual(r1.success, true);
+    assert.strictEqual(srv.remoteDirs.has(`${basePath}/OldDir/Sub`), true);
+    assert.strictEqual(srv.remoteDirs.has(`${basePath}/OldDir`), true);
+
+    // Move file to NewDir/note.md and remove OldDir/Sub & OldDir locally
+    vault.seedFile("NewDir/note.md", "hello issue 3");
+    vault.files.delete("OldDir/Sub/note.md");
+    vault.folders.delete("OldDir/Sub");
+    vault.folders.delete("OldDir");
+
+    const r2 = await engine.startSync();
+    assert.strictEqual(r2.success, true);
+    assert.strictEqual(r2.stats.uploaded, 1);
+    assert.strictEqual(r2.stats.deleted, 1, "Empty folder cleanups must NOT inflate file stats.deleted");
+    assert.strictEqual(srv.remoteFiles.has(`${basePath}/NewDir/note.md`), true);
+    assert.strictEqual(srv.remoteFiles.has(`${basePath}/OldDir/Sub/note.md`), false);
+    assert.strictEqual(srv.remoteDirs.has(`${basePath}/OldDir/Sub`), false, "Nested empty remote dir must be removed");
+    assert.strictEqual(srv.remoteDirs.has(`${basePath}/OldDir`), false, "Parent empty remote dir must be removed");
+
+    // Verify bottom-up order: OldDir/Sub deleted strictly before OldDir
+    const subDelIdx = srv.deletedPathsLog.indexOf(`${basePath}/OldDir/Sub`);
+    const parentDelIdx = srv.deletedPathsLog.indexOf(`${basePath}/OldDir`);
+    assert.ok(subDelIdx !== -1 && parentDelIdx !== -1 && subDelIdx < parentDelIdx, "Empty remote dirs must be deleted bottom-up");
+  }
+
+  // 3. Two-step delete (syncOnSave) + historical orphan remote empty dir when plans.length === 0
+  {
+    const srv = createRemoteServer();
+    const vault = createMemoryVault();
+    let settings = makeSettings();
+    const oauth = new BaiduOAuthManager(() => settings, async (s) => { settings = s; }, srv.mockHttp);
+    const client = new BaiduClient(oauth, srv.mockHttp, { delayFn: zeroDelay });
+    const manifest = new ManifestManager(vault, ".obsidian/plugins/baidu-netdisk-sync/sync_manifest.json");
+    const engine = new SyncEngine(vault, () => settings, async (s) => { settings = s; }, client, manifest);
+
+    vault.seedFile("StepDir/a.md", "step content");
+    assert.strictEqual((await engine.startSync()).success, true);
+
+    // Step 1: Move file out, KEEP empty StepDir locally -> sync -> StepDir must remain on Baidu
+    vault.seedFile("Dest/a.md", "step content");
+    vault.files.delete("StepDir/a.md");
+    assert.strictEqual((await engine.startSync()).success, true);
+    assert.strictEqual(srv.remoteDirs.has(`${basePath}/StepDir`), true, "Remote dir must remain while local empty dir still exists");
+
+    // Also plant a pre-existing historical orphan empty dir chain on Baidu
+    srv.seedRemoteDir("LegacyOrphan/Inner");
+
+    // Step 2: Delete local empty StepDir -> next sync has 0 file plans, yet cleans BOTH StepDir & LegacyOrphan
+    vault.folders.delete("StepDir");
+    const rStep2 = await engine.startSync();
+    assert.strictEqual(rStep2.success, true);
+    assert.strictEqual(rStep2.stats.deleted, 0);
+    assert.strictEqual(srv.remoteDirs.has(`${basePath}/StepDir`), false, "Two-step deleted empty dir must be cleaned on plans.length===0");
+    assert.strictEqual(srv.remoteDirs.has(`${basePath}/LegacyOrphan/Inner`), false, "Legacy orphan child must be cleaned");
+    assert.strictEqual(srv.remoteDirs.has(`${basePath}/LegacyOrphan`), false, "Legacy orphan parent must be cleaned");
+  }
+
+  // 4. Local empty folder cleanup on DELETE_LOCAL + preservation of user-created local empty folders & same-dir renames
+  {
+    const srv = createRemoteServer();
+    const vault = createMemoryVault();
+    let settings = makeSettings();
+    const oauth = new BaiduOAuthManager(() => settings, async (s) => { settings = s; }, srv.mockHttp);
+    const client = new BaiduClient(oauth, srv.mockHttp, { delayFn: zeroDelay });
+    const manifest = new ManifestManager(vault, ".obsidian/plugins/baidu-netdisk-sync/sync_manifest.json");
+    const engine = new SyncEngine(vault, () => settings, async (s) => { settings = s; }, client, manifest);
+
+    vault.seedFile("GoneFolder/Deep/note.md", "will be deleted on other device");
+    vault.seedFile("RenameDir/old.md", "will be renamed on other device");
+    vault.seedFile("KeepLocalIgnored/note.md", "synced file");
+    vault.seedFile("KeepLocalIgnored/.DS_Store", "finder junk");
+    await vault.mkdir("UserDrafts"); // Brand-new user-created local empty folder!
+    assert.strictEqual((await engine.startSync()).success, true);
+
+    // Simulate Device A deleting GoneFolder/Deep/note.md, KeepLocalIgnored/note.md, and renaming RenameDir/old.md -> RenameDir/new.md
+    srv.remoteFiles.delete(`${basePath}/GoneFolder/Deep/note.md`);
+    srv.remoteFiles.delete(`${basePath}/KeepLocalIgnored/note.md`);
+    srv.remoteFiles.delete(`${basePath}/RenameDir/old.md`);
+    srv.seedRemoteFile("RenameDir/new.md", "renamed content");
+
+    const rPull = await engine.startSync();
+    assert.strictEqual(rPull.success, true);
+
+    // GoneFolder/Deep and GoneFolder must be removed BOTH locally AND on remote (orphan cleanup)
+    assert.strictEqual(vault.folders.has("GoneFolder/Deep"), false, "Emptied nested local dir must be removed");
+    assert.strictEqual(vault.folders.has("GoneFolder"), false, "Emptied parent local dir must be removed");
+    assert.strictEqual(srv.remoteDirs.has(`${basePath}/GoneFolder`), false, "Orphaned remote dir also cleaned after local rmdir");
+
+    // UserDrafts (user-created empty folder) MUST NOT be deleted!
+    assert.strictEqual(vault.folders.has("UserDrafts"), true, "User-created local empty folder must NEVER be deleted");
+
+    // RenameDir had old.md deleted and new.md downloaded in Phase 3 -> must NOT be removed!
+    assert.strictEqual(vault.folders.has("RenameDir"), true, "Folder receiving renamed file in Phase 3 must stay intact");
+    assert.strictEqual(vault.files.has("RenameDir/new.md"), true);
+
+    // KeepLocalIgnored still holds ignored .DS_Store -> non-recursive rmdir safety must keep it intact!
+    assert.strictEqual(vault.folders.has("KeepLocalIgnored"), true, "Local dir still containing untracked/ignored file must NOT be removed");
+    assert.strictEqual(vault.files.has("KeepLocalIgnored/.DS_Store"), true);
+  }
+
+  // 5. CRITICAL SAFETY: Mobile localIgnoredPatterns (**/*.mp4) must NEVER wipe desktop's ignored files on Baidu!
+  {
+    const srv = createRemoteServer();
+    const vault = createMemoryVault();
+    let settings = makeSettings({ localIgnoredPatterns: "**/*.mp4\n**/attachments/**" });
+    const oauth = new BaiduOAuthManager(() => settings, async (s) => { settings = s; }, srv.mockHttp);
+    const client = new BaiduClient(oauth, srv.mockHttp, { delayFn: zeroDelay });
+    const manifest = new ManifestManager(vault, ".obsidian/plugins/baidu-netdisk-sync/sync_manifest.json");
+    const engine = new SyncEngine(vault, () => settings, async (s) => { settings = s; }, client, manifest);
+
+    // Desktop has Media/clip.mp4, Media/note.md, and Project/attachments/ (empty ignored dir)
+    srv.seedRemoteFile("Media/clip.mp4", "precious desktop video bytes");
+    srv.seedRemoteDir("Project/attachments");
+    vault.seedFile("Media/note.md", "mobile note");
+    assert.strictEqual((await engine.startSync()).success, true);
+
+    // Mobile moves Media/note.md away and deletes Media/ locally (mobile never saw clip.mp4!)
+    vault.seedFile("Notes/note.md", "mobile note");
+    vault.files.delete("Media/note.md");
+    vault.folders.delete("Media");
+
+    const rMobile = await engine.startSync();
+    assert.strictEqual(rMobile.success, true);
+    assert.strictEqual(srv.remoteFiles.has(`${basePath}/Media/note.md`), false);
+    assert.strictEqual(srv.remoteFiles.has(`${basePath}/Media/clip.mp4`), true, "Desktop's ignored .mp4 MUST survive on Baidu!");
+    assert.strictEqual(srv.remoteDirs.has(`${basePath}/Media`), true, "Remote dir holding ignored file must NOT be deleted");
+    assert.strictEqual(srv.remoteDirs.has(`${basePath}/Project/attachments`), true, "Ignored empty remote dir must NOT be deleted");
+    assert.strictEqual(srv.remoteDirs.has(`${basePath}/Project`), true, "Parent of ignored remote dir must NOT be deleted");
+    assert.strictEqual(srv.probePathsLog.includes(`${basePath}/Media`), false, "Raw unfiltered check should exclude Media before probing");
+  }
+
+  // 6. CRITICAL SAFETY: Cross-device TOCTOU race — concurrent upload into Race/Sub blocks deleting Race/Sub AND Race!
+  {
+    const srv = createRemoteServer();
+    const vault = createMemoryVault();
+    let settings = makeSettings();
+    const oauth = new BaiduOAuthManager(() => settings, async (s) => { settings = s; }, srv.mockHttp);
+    const client = new BaiduClient(oauth, srv.mockHttp, { delayFn: zeroDelay });
+    const manifest = new ManifestManager(vault, ".obsidian/plugins/baidu-netdisk-sync/sync_manifest.json");
+    const engine = new SyncEngine(vault, () => settings, async (s) => { settings = s; }, client, manifest);
+
+    vault.seedFile("Race/Sub/old.md", "old");
+    vault.seedFile("Race/Other/old2.md", "old2");
+    assert.strictEqual((await engine.startSync()).success, true);
+
+    // User deletes Race locally
+    vault.files.delete("Race/Sub/old.md");
+    vault.files.delete("Race/Other/old2.md");
+    vault.folders.delete("Race/Sub");
+    vault.folders.delete("Race/Other");
+    vault.folders.delete("Race");
+
+    // Simulate Device B uploading Race/Sub/concurrent.md right before pre-delete probe!
+    srv.setOnBeforeProbe((dir) => {
+      if (dir === `${basePath}/Race/Sub`) {
+        srv.seedRemoteFile("Race/Sub/concurrent.md", "freshly uploaded by device B");
+      }
+    });
+
+    const rRace = await engine.startSync();
+    assert.strictEqual(rRace.success, true);
+    assert.strictEqual(srv.remoteFiles.has(`${basePath}/Race/Sub/concurrent.md`), true, "Concurrently uploaded file MUST survive!");
+    assert.strictEqual(srv.remoteDirs.has(`${basePath}/Race/Sub`), true, "Non-empty Race/Sub must NOT be deleted");
+    assert.strictEqual(srv.remoteDirs.has(`${basePath}/Race`), true, "Parent Race must be blocked from deletion");
+    assert.strictEqual(srv.remoteDirs.has(`${basePath}/Race/Other`), false, "Sibling truly-empty Race/Other should still be cleaned");
+    assert.strictEqual(srv.probePathsLog.includes(`${basePath}/Race`), false, "Blocked parent Race should skip probe");
+  }
+
+  // 7. Protected config dirs (.obsidian, plugins, themes, snippets) vs uninstalled plugin subdir
+  {
+    const srv = createRemoteServer();
+    const vault = createMemoryVault();
+    let settings = makeSettings({ syncObsidianConfig: true, syncPlugins: true, syncThemes: true });
+    const oauth = new BaiduOAuthManager(() => settings, async (s) => { settings = s; }, srv.mockHttp);
+    const client = new BaiduClient(oauth, srv.mockHttp, { delayFn: zeroDelay });
+    const manifest = new ManifestManager(vault, ".obsidian/plugins/baidu-netdisk-sync/sync_manifest.json");
+    const engine = new SyncEngine(vault, () => settings, async (s) => { settings = s; }, client, manifest);
+
+    srv.seedRemoteDir(".obsidian/themes");
+    srv.seedRemoteDir(".obsidian/snippets");
+    srv.seedRemoteDir(".obsidian/plugins/uninstalled-plugin");
+    srv.seedRemoteDir(".bdsync-meta/plugins/baidu-netdisk-sync/tombstones");
+    vault.seedFile("keep.md", "ok");
+
+    const rCfg = await engine.startSync();
+    assert.strictEqual(rCfg.success, true);
+    assert.strictEqual(srv.remoteDirs.has(`${basePath}/.obsidian`), true, ".obsidian must stay protected");
+    assert.strictEqual(srv.remoteDirs.has(`${basePath}/.obsidian/plugins`), true, ".obsidian/plugins must stay protected");
+    assert.strictEqual(srv.remoteDirs.has(`${basePath}/.obsidian/themes`), true, ".obsidian/themes must stay protected");
+    assert.strictEqual(srv.remoteDirs.has(`${basePath}/.obsidian/snippets`), true, ".obsidian/snippets must stay protected");
+    assert.strictEqual(srv.remoteDirs.has(`${basePath}/.bdsync-meta`), true, ".bdsync-meta must stay protected");
+    assert.strictEqual(
+      srv.remoteDirs.has(`${basePath}/.obsidian/plugins/uninstalled-plugin`),
+      false,
+      "Empty uninstalled plugin subdir should be cleaned when syncPlugins is enabled"
+    );
+  }
+
+  // 8. Toggle cleanEmptyFolders: false + ConfigShare pairing roundtrip + best-effort fault tolerance
+  {
+    const srv = createRemoteServer();
+    const vault = createMemoryVault();
+    let settings = makeSettings({ cleanEmptyFolders: false });
+    const oauth = new BaiduOAuthManager(() => settings, async (s) => { settings = s; }, srv.mockHttp);
+    const client = new BaiduClient(oauth, srv.mockHttp, { delayFn: zeroDelay });
+    const manifest = new ManifestManager(vault, ".obsidian/plugins/baidu-netdisk-sync/sync_manifest.json");
+    const engine = new SyncEngine(vault, () => settings, async (s) => { settings = s; }, client, manifest);
+
+    srv.seedRemoteDir("StayEmpty");
+    const rDisabled = await engine.startSync();
+    assert.strictEqual(rDisabled.success, true);
+    assert.strictEqual(srv.remoteDirs.has(`${basePath}/StayEmpty`), true, "cleanEmptyFolders=false must skip cleanup");
+
+    // ConfigShare pairing roundtrip preserves cleanEmptyFolders
+    const code = await exportEncryptedConfig(settings, "pin-1234");
+    const imported = await importEncryptedConfig(code, "pin-1234");
+    assert.strictEqual(imported.cleanEmptyFolders, false, "ConfigShare must preserve cleanEmptyFolders=false");
+
+    // Best-effort fault tolerance: probe/delete failure warns without marking sync failed
+    settings = makeSettings({ cleanEmptyFolders: true });
+    srv.setFailDeleteForDir(`${basePath}/StayEmpty`);
+    const rWarn = await engine.startSync();
+    assert.strictEqual(rWarn.success, true, "Empty folder cleanup failure must NOT fail the whole sync run");
+    assert.strictEqual(rWarn.stats.errors, 0, "Empty folder cleanup failure must NOT increment stats.errors");
+    assert.ok(
+      engine.getLogs().some((l) => l.level === "warn" && l.message.includes("StayEmpty")),
+      "Cleanup failure must emit a warn log"
+    );
+  }
+
+  console.log("   All Issue #3 bidirectional empty folder cleanup tests passed!");
+}
+
 async function runAll() {
   testMD5();
   testI18n();
@@ -3384,6 +4329,8 @@ async function runAll() {
   await testDataLossProtectionSuite();
   await testDeepAuditProtectionsSuite();
   await testStaleDeviceDeletionDefenseSuite();
+  await testListallPersistenceAndParallelBfsSuite();
+  await testEmptyFolderCleanupSuite();
   console.log("🎉 All unit & integration tests passed successfully!");
 }
 

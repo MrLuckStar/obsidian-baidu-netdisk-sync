@@ -21,6 +21,7 @@ export interface BaiduSyncSettings {
   syncObsidianConfig: boolean;
   syncPlugins: boolean;
   syncThemes: boolean;
+  cleanEmptyFolders: boolean;
   ignoredPatterns: string; // Newline separated global patterns (included in device pairing)
   localIgnoredPatterns: string; // Newline separated device-only patterns (never exported/overwritten)
 
@@ -31,6 +32,9 @@ export interface BaiduSyncSettings {
 
   // Local device identity (never exported/overwritten during pairing)
   deviceId: string;
+
+  // Internal runtime capability cache (never exported/overwritten during pairing)
+  listallUnsupportedCache: Record<string, number>;
 
   // E2EE
   enableE2EE: boolean;
@@ -58,6 +62,7 @@ export const DEFAULT_SETTINGS: BaiduSyncSettings = {
   syncObsidianConfig: true,
   syncPlugins: true,
   syncThemes: true,
+  cleanEmptyFolders: true,
   ignoredPatterns: [
     "**/.git/**",
     "**/.DS_Store",
@@ -73,6 +78,7 @@ export const DEFAULT_SETTINGS: BaiduSyncSettings = {
   staleSyncThresholdDays: 30,
 
   deviceId: "",
+  listallUnsupportedCache: {},
 
   enableE2EE: false,
   e2eePassword: "",

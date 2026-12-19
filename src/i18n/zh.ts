@@ -107,6 +107,7 @@ export const zh: Record<TranslationKey, string> = {
   "engine.conflictPreserved": "检测到冲突，已保留主文件 {path} 并将旧版本另存为 {conflictPath}",
   "engine.skippedMaxSize": "已跳过超大文件 ({sizeMB} MB > 上限 {limitMB} MB): {path}",
   "engine.listallFallback": "递归列举接口不可用 (errno: {errno})，自动降级为逐目录扫描。",
+  "engine.listallFallbackScope": "当前网盘应用或路径不支持递归列举接口 (errno: 20020)，已自动切换并记住逐目录扫描模式（属百度个人应用常见限制，无需额外开通权限，不影响同步完整性）。",
   "engine.vaultTimeoutProbing": "本地文件操作超时 ({op}, {seconds}s)，正在探测底层文件系统桥接状态...",
   "engine.bridgeProbeAlive": "文件系统桥接响应正常，跳过本次超时操作 ({op}) 并继续同步。",
   "engine.bridgeDeadlock": "检测到移动端底层文件系统桥接已无响应，已安全中止本轮同步并保留最近一次增量进度。请彻底重启 Obsidian 后继续同步。",
@@ -138,6 +139,10 @@ export const zh: Record<TranslationKey, string> = {
   "engine.staleGuardOfflineAborted": "安全门禁触发：当前设备已超过 {days} 天未同步，且存在 {uploadCount} 个无删除记录覆盖的本地独有待上传文件。已暂停以防复活旧文件，请在同步日志中选择处理方式。",
   "engine.staleTrustCloudApplied": "已按“以云端为准”恢复：将 {trashed} 个本地多出文件移入本地回收站，并拉回 {restored} 个云端文件。",
   "engine.staleMergeUploadApplied": "已按用户确认放行本次陈旧/空基线门禁，继续双向合并并上传 {count} 个本地独有文件。",
+  "engine.cleanedEmptyRemoteDirs": "已清理 {count} 个网盘空目录。",
+  "engine.cleanedEmptyLocalDirs": "已清理 {count} 个本地空目录。",
+  "engine.cleanEmptyRemoteDirFailed": "清理网盘空目录失败，已跳过 ({path}): {detail}",
+  "engine.cleanEmptyLocalDirFailed": "清理本地空目录失败，已跳过 ({path}): {detail}",
 
   // Plaintext migration
   "migration.alreadyRunning": "已有同步任务正在运行，请等待当前任务完成。",
@@ -187,7 +192,7 @@ export const zh: Record<TranslationKey, string> = {
 
   "settings.sec3.heading": "3. 存储目录与冲突策略",
   "settings.remotePath.name": "网盘端根目录",
-  "settings.remotePath.desc": "网盘中存放此知识库的绝对路径 (默认: /apps/obsidian_vault)",
+  "settings.remotePath.desc": "网盘中存放此知识库的绝对路径 (默认: /apps/obsidian_vault)。若使用个人开发者应用，建议置于 /apps/<你的应用名>/ 下；即便不支持递归列举 (errno: 20020)，插件也会自动记住并安全降级为并发逐目录扫描。",
   "settings.conflict.name": "双端冲突处理策略",
   "settings.conflict.desc": "多设备同时修改同一文件时的仲裁方式",
   "settings.conflict.optCopy": "保留冲突副本（推荐，零数据丢失）",
@@ -200,6 +205,8 @@ export const zh: Record<TranslationKey, string> = {
   "settings.syncPlugins.desc": "开启后将在多端同步已安装的社区插件",
   "settings.syncThemes.name": "同步外观、主题与 CSS 片段 ({configDir}/themes & snippets)",
   "settings.syncThemes.desc": "开启后同步已下载的主题与自定义 CSS 片段",
+  "settings.cleanEmptyFolders.name": "自动清理空文件夹",
+  "settings.cleanEmptyFolders.desc": "同步删除文件后自动清理网盘残留空目录，并清理因远端删除而变空的本地目录（不会误删你在本地新建的空文件夹）",
   "settings.ignoredPatterns.name": "全局排除规则 (Global Ignored Patterns)",
   "settings.ignoredPatterns.desc": "每行一条 Glob 匹配规则，匹配的文件将不参与同步（会随跨设备快速配对码导出/导入）",
   "settings.localIgnoredPatterns.name": "本机专属排除规则 (仅当前设备生效)",

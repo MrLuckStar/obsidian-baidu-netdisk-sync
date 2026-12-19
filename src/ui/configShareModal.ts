@@ -198,6 +198,9 @@ export class ImportConfigModal extends Modal {
             if (config.syncThemes !== undefined) {
               this.plugin.settings.syncThemes = config.syncThemes;
             }
+            if (config.cleanEmptyFolders !== undefined) {
+              this.plugin.settings.cleanEmptyFolders = config.cleanEmptyFolders;
+            }
             if (config.ignoredPatterns !== undefined) {
               this.plugin.settings.ignoredPatterns = config.ignoredPatterns;
             }
@@ -217,6 +220,9 @@ export class ImportConfigModal extends Modal {
               this.plugin.settings.e2eePassword = config.e2eePassword;
               clearKeyCache();
             }
+
+            this.plugin.settings.listallUnsupportedCache = {};
+            this.plugin.client.clearListallUnsupportedCache();
 
             await this.plugin.saveSettings();
             this.plugin.resetInterval();

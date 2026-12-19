@@ -105,6 +105,7 @@ export const en = {
   "engine.conflictPreserved": "Conflict preserved for {path}; backup saved to {conflictPath}",
   "engine.skippedMaxSize": "Skipped oversized file ({sizeMB} MB > limit {limitMB} MB): {path}",
   "engine.listallFallback": "Recursive listing unavailable (errno: {errno}); falling back to directory scan.",
+  "engine.listallFallbackScope": "Recursive listing is not permitted for this app or path (errno: 20020). Switched to directory scan and saved this preference; no extra permissions are required and sync integrity is unaffected.",
   "engine.vaultTimeoutProbing": "Local file operation timed out ({op}, {seconds}s); probing filesystem bridge...",
   "engine.bridgeProbeAlive": "Filesystem bridge is responsive; skipping timed-out operation ({op}).",
   "engine.bridgeDeadlock": "Local filesystem bridge stopped responding. Sync was paused safely after saving the latest checkpoint. Please restart Obsidian to resume.",
@@ -136,6 +137,10 @@ export const en = {
   "engine.staleGuardOfflineAborted": "Safety guard triggered: this device has not synced for {days} days and plans to upload {uploadCount} unexplained local-only files. Choose a recovery action in sync logs.",
   "engine.staleTrustCloudApplied": "Applied trust-cloud recovery: moving {trashed} unexplained local files to trash and restoring {restored} remote files.",
   "engine.staleMergeUploadApplied": "Proceeding with two-way merge and uploading {count} local-only files by user confirmation.",
+  "engine.cleanedEmptyRemoteDirs": "Cleaned up {count} empty remote folder(s) on Baidu Netdisk.",
+  "engine.cleanedEmptyLocalDirs": "Cleaned up {count} empty local folder(s).",
+  "engine.cleanEmptyRemoteDirFailed": "Skipped cleaning up empty remote folder ({path}): {detail}",
+  "engine.cleanEmptyLocalDirFailed": "Skipped cleaning up empty local folder ({path}): {detail}",
 
   // Plaintext migration
   "migration.alreadyRunning": "A sync task is already running. Please wait for it to finish.",
@@ -185,7 +190,7 @@ export const en = {
 
   "settings.sec3.heading": "3. Storage path and conflict policy",
   "settings.remotePath.name": "Remote root directory",
-  "settings.remotePath.desc": "Absolute path on Baidu Netdisk for this vault (e.g. /apps/obsidian_vault)",
+  "settings.remotePath.desc": "Absolute path on Baidu Netdisk for this vault (e.g. /apps/obsidian_vault). For personal developer apps, placing it under /apps/<your_app_name>/ is recommended; if recursive listing returns errno 20020, the plugin automatically remembers and safely falls back to parallel directory scanning.",
   "settings.conflict.name": "Conflict resolution strategy",
   "settings.conflict.desc": "Choose how concurrent edits on multiple devices are handled",
   "settings.conflict.optCopy": "Create conflict copy (recommended, zero data loss)",
@@ -198,6 +203,8 @@ export const en = {
   "settings.syncPlugins.desc": "Sync installed third-party plugins across devices",
   "settings.syncThemes.name": "Sync themes and CSS snippets ({configDir}/themes & snippets)",
   "settings.syncThemes.desc": "Sync installed themes and custom CSS snippets across devices",
+  "settings.cleanEmptyFolders.name": "Clean up empty folders",
+  "settings.cleanEmptyFolders.desc": "Remove empty folders left behind on Baidu Netdisk after deletions and clean local folders emptied by remote deletions (never removes newly created local empty folders)",
   "settings.ignoredPatterns.name": "Global ignored patterns",
   "settings.ignoredPatterns.desc": "One glob pattern per line; excluded from sync and included in multi-device pairing exports",
   "settings.localIgnoredPatterns.name": "Device-only ignored patterns",
