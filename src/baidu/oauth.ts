@@ -8,6 +8,7 @@ import {
   sanitizeErrorMessage
 } from "./types";
 import { t } from "../i18n";
+import { logError } from "../util/logger";
 
 export class BaiduOAuthManager {
   private refreshInFlight: Promise<string> | null = null;
@@ -173,7 +174,7 @@ export class BaiduOAuthManager {
       return latestSettings.accessToken;
     } catch (err: unknown) {
       const msg = sanitizeErrorMessage(err instanceof Error ? err.message : String(err));
-      console.error("[BaiduSync] Token refresh failed:", msg);
+      logError("Token refresh failed:", msg);
       if (err instanceof FatalApiError) {
         throw new FatalApiError(msg, err.code);
       }

@@ -1,5 +1,6 @@
 import { FS_META_TIMEOUT_MS, withTimeout } from "./timeout";
 import { t } from "../i18n";
+import { logError } from "../util/logger";
 
 export interface ManifestStorageAdapter {
   exists(path: string): Promise<boolean>;
@@ -267,7 +268,7 @@ export class ManifestManager {
             this.lastSaveTime = Date.now();
           } catch (err) {
             this.dirtyCount += dirtySnapshot;
-            console.error("[BaiduSync] Failed to save sync_manifest:", err);
+            logError("Failed to save sync_manifest:", err);
             throw err;
           }
         } while (this.pendingResave || this.dirtyCount > 0);

@@ -32,6 +32,7 @@
 4. **🔒 高性能工业级端到端加密 (E2EE v2)**
    - 可选零知识端到端加密（**E2EE v2**：PBKDF2-SHA256 600,000 次会话主密钥内存缓存 + 每文件独立 HKDF-SHA256 密钥 + AES-256-GCM + Header AAD 完整性认证），移动端大库批量加解密速度提升百倍，同时完全向下兼容解密历史 v1（含 10 万次迭代）密文。
    - > ⚠️ **v1.1.0 E2EE 升级提示**：新版本写入采用 E2EE v2 格式（向下完全兼容读取 v1），如已开启端到端加密，请确保**所有同步设备均升级至 v1.1.0 及以上版本**。
+   - > 🔐 **v1.3.0 凭证安全升级提示**：从 v1.3.0 起，AppKey / AppSecret / Token / E2EE 密码改存系统钥匙串（Obsidian SecretStorage），不再写入 `data.json`，旧明文配置会在首次加载时自动迁移并剔除；因使用 SecretStorage，**最低 Obsidian 版本提升至 1.11.4**。凭证不再随 vault 目录拷贝迁移，换机请使用配对码导入或重新授权；若旧 `data.json` 曾外泄，建议重置 AppSecret 并重新授权。
 
 ---
 
@@ -41,7 +42,7 @@
 - ⚡ **高速协议调度、真并发与极速秒传**：支持 1~5 路真并发传输、`listall` 递归拉取（带 `list` 自动降级回退）、100 条批量 `filemetas` 与批量删除、4MB 动态切片与 `content-md5`/`slice-md5` 云端秒传，同时具备 64 位 `fs_id` 精度保护与 OAuth 单飞刷新重试。
 - 🛡️ **零数据丢失冲突保护 (Conflict Copy + LWW)**：内置 3-Way 差异规划引擎与无清单明文 MD5 去重；多设备并发编辑冲突时**默认自动保留冲突副本**（`*.conflict-YYYYMMDD-HHmmss.*`）防止静默覆盖丢稿，也可按需在设置中切换为 LWW 最新时间覆盖。
 - ♻️ **双向防误删保护 (Dual Trash)**：本地删除移入 Obsidian 回收站 (`.trash`)，云端删除进入百度网盘回收站，杜绝误操作丢失资产。
-- 🧩 **精细配置同步与双层过滤**：自由选择同步 `.obsidian/` 下的插件、主题与 CSS 片段 (`snippets/`)，精确排除本插件敏感目录及 `workspace*.json` 设备缓存；同时区分**全局排除规则**与**本机专属排除规则**（绝不随配对码覆盖，便于手机端跳过大体积附件目录）。
+- 🧩 **精细配置同步与双层过滤**：自由选择同步 `.obsidian/` 下的插件、主题与 CSS 片段 (`snippets/`)，精确排除本插件敏感目录及 `workspace*.json` 设备缓存；同时区分**全局排除规则**与**本机专属排除规则**（绝不随配对码覆盖，便于手机端跳过大体积附件目录）。所有凭证（AppKey / AppSecret / Token / E2EE 密码）仅保存在操作系统钥匙串，不落盘 `data.json`。
 - 🚀 **多样触发矩阵**：支持侧边栏图标、状态栏、快捷命令、启动自动同步、定时后台轮询，以及覆盖修改/创建/删除/重命名的防抖自动同步（含回写抑制防 ping-pong 循环）。
 
 ---
@@ -57,7 +58,7 @@
 
 #### 步骤二：一键迁移到手机 / 平板 / 第二台设备
 1. 在电脑端插件设置中，找到 **“2. 多设备快速配对与配置迁移”**；
-2. 点击 **“导出配置至其他设备”**，设置独立的临时配对密码（PIN），生成并复制加密配对码；
+2. 点击 **“导出配置至其他设备”**，设置独立的临时配对密码（PIN，**至少 8 位**），生成并复制加密配对码；
 3. 打开手机/平板上的 Obsidian，在社区插件市场安装并启用本插件；
 4. 进入插件设置，点击 **“导入外部设备配置”**，粘贴配对码并输入密码，点击应用；
 5. **搞定！** 移动端立即连接成功，无需在手机上重复申请应用或登录授权。
@@ -65,6 +66,8 @@
 ---
 
 ### 🛠️ 安装方式
+
+> 环境要求：Obsidian 1.11.4 及以上（v1.3.0 起使用系统钥匙串 SecretStorage 保存凭证）。
 
 #### 方式 1：Obsidian 官方社区插件市场（推荐）
 1. 打开 Obsidian -> **设置** -> **第三方插件** -> 关闭“受限模式”；
@@ -124,6 +127,7 @@ npm run build
 4. **🔒 High-Performance End-to-End Encryption (E2EE v2)**
    - Optional zero-knowledge client-side encryption (**E2EE v2**: cached PBKDF2-SHA256 600k master key + per-file HKDF-SHA256 AES-256-GCM keys + authenticated 56-byte header AAD), delivering orders-of-magnitude faster mobile batch sync while remaining fully backward-compatible with legacy v1 (600k & 100k) ciphertexts.
    - > ⚠️ **v1.1.0 E2EE upgrade note**: v1.1.0 writes E2EE v2 format (while seamlessly decrypting legacy v1 files). If E2EE is enabled, please **upgrade all synced devices to v1.1.0+** so every device can decrypt newly uploaded files.
+   - > 🔐 **v1.3.0 credential security note**: credentials (AppKey / AppSecret / tokens / E2EE password) now live in the OS keychain via Obsidian SecretStorage instead of `data.json`, and legacy plaintext entries are migrated and stripped automatically on first load. This raises the **minimum Obsidian version to 1.11.4**. Credentials no longer travel with a copied vault folder — pair again or re-authorize on a new machine; if an old `data.json` was ever exposed, reset your AppSecret and re-authorize.
 
 ---
 
@@ -142,7 +146,7 @@ npm run build
 
 1. **Primary Device (e.g. Desktop)**:
    - Configure your personal developer AppKey/Secret and complete OAuth in plugin settings.
-   - Go to **Section 2: Multi-device quick pairing**, click **Export configuration**, set a temporary PIN, and copy the pairing code.
+   - Go to **Section 2: Multi-device quick pairing**, click **Export configuration**, set a temporary PIN (at least 8 characters), and copy the pairing code.
 2. **Secondary Device (e.g. iPhone, iPad, Android)**:
    - Install **Baidu Netdisk Sync** from the Obsidian Community Store.
    - Open plugin settings -> click **Import configuration**, paste the code, enter your PIN, and submit.
@@ -151,6 +155,8 @@ npm run build
 ---
 
 ### 🛠️ Installation
+
+> Requirements: Obsidian 1.11.4 or later (v1.3.0 stores credentials in the OS keychain via SecretStorage).
 
 #### Option 1: Obsidian Community Plugin Directory (Recommended)
 1. Open Obsidian -> **Settings** -> **Community plugins** -> Turn off Restricted mode.

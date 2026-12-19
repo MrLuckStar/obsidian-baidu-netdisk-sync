@@ -154,6 +154,27 @@ export interface SyncRunResult {
   staleGuardAborted?: boolean;
 }
 
+interface SyncRunProgress {
+  processed: number;
+  totalOps: number;
+  completedMutations: number;
+}
+
+interface ExecuteRunState {
+  readonly runId: number;
+  readonly settings: BaiduSyncSettings;
+  readonly cleanBase: string;
+  currentDeviceId: string;
+  readonly ctx: SyncRunContext;
+  readonly stats: SyncStats;
+  readonly options: SyncRunOptions;
+  readonly startTime: number;
+  readonly progress: SyncRunProgress;
+  readonly ensuredDirs: Set<string>;
+  manifestReset: boolean;
+  runSucceeded: boolean;
+}
+
 export function normalizeAndValidateRemoteBasePath(raw: string): {
   normalized: string;
   error?: string;
@@ -978,39 +999,25 @@ export class SyncEngine {
     const ctx = this.createRunContext(runId, settings.concurrency || 3);
     this.activeCtx = ctx;
 
-    const startTime = Date.now();
-    const ensuredDirs = new Set<string>();
-    let manifestResetThisRun = false;
-    let completedMutations = 0;
-    let runSucceeded = false;
+    const run: ExecuteRunState = {
+      runId,
+      settings,
+      cleanBase,
+      currentDeviceId: "",
+      ctx,
+      stats,
+      options,
+      startTime: Date.now(),
+      progress: { processed: 0, totalOps: 0, completedMutations: 0 },
+      ensuredDirs: new Set<string>(),
+      manifestReset: false,
+      runSucceeded: false
+    };
+    let tombstoneShards: RemoteTombstoneShardRef[] = [];
 
     try {
-      const currentDeviceId = await this.ensureDeviceId(settings);
-
-      this.setState("preparing", t("engine.loadingManifest"));
-      try {
-        await this.manifest.load();
-        await this.tombstones.load();
-      } catch (err: unknown) {
-        if (err instanceof OperationTimeoutError && err.kind === "vault") {
-          const alive = await this.probeBridgeHealth(ctx);
-          if (!alive) {
-            const deadlockErr = ctx.bridgeError ?? new BridgeDeadlockError(t("engine.bridgeDeadlock"));
-            ctx.abortRun(deadlockErr);
-            throw deadlockErr;
-          }
-        }
-        if (err instanceof Error && err.message === t("engine.manifestCorrupted")) {
-          this.lastRunManifestCorrupted = true;
-        }
-        throw err;
-      }
-
-      if (this.manifest.wasRecoveredFromBackup()) {
-        this.addLog("warn", t("engine.manifestRecoveredFromBackup"));
-      }
-
-      this.tombstones.ensureRemoteBase(cleanBase, currentDeviceId);
+      run.currentDeviceId = await this.ensureDeviceId(settings);
+      await this.loadRunBaseline(ctx, cleanBase, run.currentDeviceId);
 
       // Step 1: Scan local files
       this.setState("diffing", t("engine.scanningLocal"));
@@ -1018,95 +1025,33 @@ export class SyncEngine {
 
       // Step 2: Scan remote files (including case-collision detection & cloud tombstone shards)
       this.setState("diffing", t("engine.scanningRemote"));
-      const { files: remoteFiles, caseCollisions, tombstoneShards } = await this.scanRemoteFiles(cleanBase);
+      const remoteScan = await this.scanRemoteFiles(cleanBase);
+      const remoteFiles = remoteScan.files;
+      const caseCollisions = remoteScan.caseCollisions;
+      tombstoneShards = remoteScan.tombstoneShards;
 
       // Step 2.5: Incrementally sync cloud tombstone shards (fail-closed on decrypt/fetch error)
       if (tombstoneShards.length > 0) {
         try {
-          await this.syncRemoteTombstoneShards(tombstoneShards, currentDeviceId, settings);
+          await this.syncRemoteTombstoneShards(tombstoneShards, run.currentDeviceId, settings);
         } catch (err: unknown) {
           const detail = sanitizeErrorMessage(err instanceof Error ? err.message : String(err));
           throw new Error(t("engine.tombstoneSyncFailed", { detail }));
         }
       }
-      const mergedTombstones = this.tombstones.getMergedTombstones(currentDeviceId);
+      const mergedTombstones = this.tombstones.getMergedTombstones(run.currentDeviceId);
 
       // Step 3: Guard against remoteBasePath change (reset stale baseline so local files are never wiped)
-      const expectedPrefix = `${cleanBase}/`;
-      const existingManifestFiles = this.manifest.getAll();
-      const existingManifestKeys = Object.keys(existingManifestFiles);
-      const savedBase = this.manifest.getRemoteBasePath();
-
-      if (existingManifestKeys.length > 0) {
-        let baseChanged = false;
-        let previousBaseLabel = savedBase ? normalizeRemoteBase(savedBase) || "/" : "";
-
-        if (savedBase !== undefined) {
-          baseChanged = normalizeRemoteBase(savedBase) !== cleanBase;
-        } else {
-          // Strict exact path check (`${expectedPrefix}${k}`) catches parent-dir switches
-          // like `/apps/obsidian_vault` -> `/apps`, unlike a loose startsWith check.
-          const anyExactMatch = existingManifestKeys.some((k) => {
-            const rp = existingManifestFiles[k]?.remotePath;
-            return (
-              typeof rp === "string" &&
-              rp.normalize("NFC") === `${expectedPrefix}${k.normalize("NFC")}`
-            );
-          });
-          if (!anyExactMatch) {
-            baseChanged = true;
-            const sample = existingManifestFiles[existingManifestKeys[0]];
-            if (sample && typeof sample.remotePath === "string" && sample.remotePath.endsWith(`/${sample.path}`)) {
-              previousBaseLabel = sample.remotePath.slice(0, -(sample.path.length + 1)) || "/";
-            } else {
-              previousBaseLabel = "(previous)";
-            }
-          }
-        }
-
-        if (baseChanged) {
-          this.addLog(
-            "warn",
-            t("engine.remoteBaseChanged", {
-              previous: previousBaseLabel || "/",
-              current: cleanBase
-            })
-          );
-          this.manifest.resetForRemoteBase(cleanBase);
-          manifestResetThisRun = true;
-        } else {
-          this.manifest.setRemoteBasePath(cleanBase);
-        }
-      } else {
-        this.manifest.setRemoteBasePath(cleanBase);
-      }
+      run.manifestReset = await this.resolveRemoteBaseChange(cleanBase);
 
       // Exclude case-colliding remote paths (and matching local/manifest entries) from planning
-      const collidedLowerKeys = new Set<string>();
-      for (const group of caseCollisions) {
-        stats.errors++;
-        this.addLog("error", t("engine.caseCollisionSkipped", { paths: group.join(", ") }));
-        for (const p of group) {
-          collidedLowerKeys.add(p.toLowerCase());
-        }
-      }
-
       const rawManifestFiles = this.manifest.getAll();
-      let activeManifestFiles = rawManifestFiles;
-      if (collidedLowerKeys.size > 0) {
-        for (const key of Array.from(localFiles.keys())) {
-          if (collidedLowerKeys.has(key.toLowerCase())) {
-            localFiles.delete(key);
-          }
-        }
-        const filteredManifest: Record<string, ManifestItem> = {};
-        for (const [k, v] of Object.entries(rawManifestFiles)) {
-          if (!collidedLowerKeys.has(k.toLowerCase())) {
-            filteredManifest[k] = v;
-          }
-        }
-        activeManifestFiles = filteredManifest;
-      }
+      const activeManifestFiles = this.excludeCaseCollisions(
+        localFiles,
+        rawManifestFiles,
+        caseCollisions,
+        stats
+      );
 
       // Step 3.2: Verify any statFast-suspected local changes against real disk stat
       await this.reverifySuspectedLocalChanges(localFiles, activeManifestFiles, ctx);
@@ -1131,204 +1076,41 @@ export class SyncEngine {
           conflictStrategy: settings.conflictStrategy,
           enableE2EE: settings.enableE2EE,
           tombstones: mergedTombstones,
-          currentDeviceId
+          currentDeviceId: run.currentDeviceId
         }
       );
 
       // Step 3.5: Bidirectional mass-deletion safety circuit breaker
-      // Tombstone-verified local deletions are explicitly corroborated by another device's deletion
-      // record and flow smoothly to local .trash; unverified disappearances stay strictly guarded.
-      let trackedCount = 0;
-      for (const k of Object.keys(activeManifestFiles)) {
-        if (!this.filter.shouldIgnore(k, false)) {
-          trackedCount++;
-        }
-      }
-      const localDeletePlans = plans.filter((p) => p.action === "DELETE_LOCAL");
-      const unverifiedLocalDeleteCount = localDeletePlans.filter((p) => !p.tombstoneVerified).length;
-      const verifiedLocalDeleteCount = localDeletePlans.length - unverifiedLocalDeleteCount;
-      const remoteDeleteCount = plans.filter((p) => p.action === "DELETE_REMOTE").length;
-
-      if (verifiedLocalDeleteCount > 0) {
-        this.addLog(
-          "info",
-          t("engine.tombstoneVerifiedDeletes", { count: verifiedLocalDeleteCount })
-        );
-      }
-
-      const localWipeEmptyRemote =
-        trackedCount >= this.emptySideGuardMinManifest &&
-        remoteFiles.size === 0 &&
-        unverifiedLocalDeleteCount >= this.emptySideGuardMinManifest;
-      const localWipeMass =
-        unverifiedLocalDeleteCount >= this.massDeleteMinCount &&
-        trackedCount > 0 &&
-        unverifiedLocalDeleteCount / trackedCount >= this.massDeleteRatio;
-
-      const remoteWipeEmptyLocal =
-        trackedCount >= this.emptySideGuardMinManifest &&
-        localFiles.size === 0 &&
-        remoteDeleteCount >= this.emptySideGuardMinManifest;
-      const remoteWipeMass =
-        remoteDeleteCount >= this.massDeleteMinCount &&
-        trackedCount > 0 &&
-        remoteDeleteCount / trackedCount >= this.massDeleteRatio;
-
-      if (localWipeEmptyRemote || localWipeMass) {
-        if (options.bypassMassDeleteGuard) {
-          this.addLog("warn", t("engine.massDeleteBypassed"));
-        } else {
-          const msg = t("engine.massDeleteLocalAborted", {
-            count: unverifiedLocalDeleteCount,
-            total: trackedCount,
-            remoteCount: remoteFiles.size
-          });
-          this.lastRunMassDeleteAborted = true;
-          this.addLog("error", msg);
-          this.setState("error", msg);
-          return { success: false, stats, massDeleteAborted: true };
-        }
-      }
-
-      if (remoteWipeEmptyLocal || remoteWipeMass) {
-        if (options.bypassMassDeleteGuard) {
-          this.addLog("warn", t("engine.massDeleteBypassed"));
-        } else {
-          const msg = t("engine.massDeleteRemoteAborted", {
-            count: remoteDeleteCount,
-            total: trackedCount,
-            localCount: localFiles.size
-          });
-          this.lastRunMassDeleteAborted = true;
-          this.addLog("error", msg);
-          this.setState("error", msg);
-          return { success: false, stats, massDeleteAborted: true };
-        }
-      }
+      const massDeleteCheck = this.evaluateMassDeleteGuard(
+        plans,
+        activeManifestFiles,
+        localFiles,
+        remoteFiles,
+        stats,
+        options
+      );
+      if (massDeleteCheck.abort) return massDeleteCheck.abort;
 
       // Step 3.6: Layer 3 Stale-Device & Empty-Baseline Wakeup Guard
-      const unexplainedLocalOnlyUploads = plans.filter((p) => p.action === "UPLOAD" && !p.remote);
-      const staleThresholdDays =
-        typeof settings.staleSyncThresholdDays === "number" && Number.isFinite(settings.staleSyncThresholdDays)
-          ? Math.max(0, settings.staleSyncThresholdDays)
-          : 30;
-      const lastSyncTime = this.manifest.getLastSyncTime();
-      const elapsedSinceLastSync = lastSyncTime > 0 ? Math.max(0, Date.now() - lastSyncTime) : 0;
-      const staleDays = Math.floor(elapsedSinceLastSync / 86_400_000);
-
-      const isEmptyBaselineToPopulatedRemote =
-        trackedCount === 0 &&
-        remoteFiles.size > 0 &&
-        unexplainedLocalOnlyUploads.length > 0;
-      const isStaleDeviceWithUploads =
-        staleThresholdDays > 0 &&
-        lastSyncTime > 0 &&
-        elapsedSinceLastSync >= staleThresholdDays * 86_400_000 &&
-        unexplainedLocalOnlyUploads.length > 0;
-
-      if (isEmptyBaselineToPopulatedRemote || isStaleDeviceWithUploads) {
-        if (!options.staleResolution) {
-          const samplePaths = unexplainedLocalOnlyUploads.slice(0, 5).map((p) => p.path);
-          this.lastRunStaleGuardAborted = true;
-          this.lastStaleGuardInfo = {
-            reason: isEmptyBaselineToPopulatedRemote ? "empty-baseline" : "stale-days",
-            uploadCount: unexplainedLocalOnlyUploads.length,
-            remoteCount: remoteFiles.size,
-            staleDays,
-            samplePaths
-          };
-          const msg = isEmptyBaselineToPopulatedRemote
-            ? t("engine.staleGuardEmptyBaselineAborted", {
-                uploadCount: unexplainedLocalOnlyUploads.length,
-                remoteCount: remoteFiles.size
-              })
-            : t("engine.staleGuardOfflineAborted", {
-                days: staleDays,
-                uploadCount: unexplainedLocalOnlyUploads.length
-              });
-          const detail = samplePaths.length > 0 ? samplePaths.join(", ") : undefined;
-          this.addLog("error", msg, detail);
-          this.setState("error", msg);
-          return { success: false, stats, staleGuardAborted: true };
-        }
-
-        if (options.staleResolution === "trust-cloud") {
-          let trashedLocalOnly = 0;
-          let restoredRemoteDeletes = 0;
-          plans = plans.map((p) => {
-            if (p.action === "UPLOAD" && !p.remote) {
-              trashedLocalOnly++;
-              return {
-                ...p,
-                action: "DELETE_LOCAL",
-                tombstoneVerified: true,
-                reason: t("plan.trustCloudTrashLocal")
-              };
-            }
-            if (p.action === "DELETE_REMOTE" && !p.local && p.remote) {
-              restoredRemoteDeletes++;
-              return {
-                ...p,
-                action: "DOWNLOAD",
-                reason: t("plan.trustCloudRestoreRemote")
-              };
-            }
-            return p;
-          });
-          this.addLog(
-            "warn",
-            t("engine.staleTrustCloudApplied", {
-              trashed: trashedLocalOnly,
-              restored: restoredRemoteDeletes
-            })
-          );
-        } else if (options.staleResolution === "merge-upload") {
-          this.addLog(
-            "warn",
-            t("engine.staleMergeUploadApplied", {
-              count: unexplainedLocalOnlyUploads.length
-            })
-          );
-        }
-      }
+      const staleCheck = this.applyStaleDeviceGuard(
+        plans,
+        remoteFiles,
+        massDeleteCheck.trackedCount,
+        stats,
+        options,
+        settings
+      );
+      if (staleCheck.abort) return staleCheck.abort;
+      plans = staleCheck.plans;
 
       // Step 3.7: Budgeted lazy backfill of plaintext localMd5 for legacy E2EE manifest entries
       await this.backfillLegacyE2EELocalMd5(localFiles, remoteFiles, settings, ctx);
 
       if (plans.length === 0) {
-        if (this.tombstones.isOwnShardPendingUpload()) {
-          try {
-            await this.flushOwnTombstoneShard(cleanBase, currentDeviceId, settings);
-          } catch (err: unknown) {
-            stats.errors++;
-            const detail = sanitizeErrorMessage(err instanceof Error ? err.message : String(err));
-            this.addLog("warn", t("engine.tombstoneUploadFailed", { detail }));
-          }
-        }
-        await this.cleanupRetiredTombstoneShards(tombstoneShards, currentDeviceId, ctx);
-        if (this.tombstones.isDirty()) {
-          await this.tombstones.save();
-        }
-        if (this.manifest.isDirty()) {
-          this.manifest.setRemoteBasePath(cleanBase);
-          this.manifest.updateLastSyncTime();
-          await this.manifest.save();
-        }
-        runSucceeded = true;
+        await this.flushTombstonesAndSaveManifest(run, tombstoneShards, false);
+        run.runSucceeded = true;
         if (stats.errors > 0) {
-          const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
-          this.addLog(
-            "warn",
-            t("engine.summary", {
-              elapsed,
-              uploaded: stats.uploaded,
-              downloaded: stats.downloaded,
-              deleted: stats.deleted,
-              conflicts: stats.conflicts,
-              skipped: stats.skipped,
-              errors: stats.errors
-            })
-          );
+          this.logRunSummary(run);
           this.setState("idle", t("engine.stateComplete"));
           return { success: false, stats };
         }
@@ -1365,167 +1147,21 @@ export class SyncEngine {
         (p) => p.action !== "DELETE_REMOTE" && p.action !== "DELETE_LOCAL"
       );
 
-      const totalOps = plans.length;
-      let processed = 0;
-      this.setState("syncing", t("engine.syncProgress", { done: 0, total: totalOps }));
+      run.progress.totalOps = plans.length;
+      this.setState("syncing", t("engine.syncProgress", { done: 0, total: run.progress.totalOps }));
 
       // Phase 1: Execute batched remote deletions (up to 100 paths per API call)
-      for (let i = 0; i < remoteDeleteItems.length; i += DELETE_BATCH_SIZE) {
-        if (!ctx.isCurrent()) break;
-        const batch = remoteDeleteItems.slice(i, i + DELETE_BATCH_SIZE);
-
-        // TOCTOU check: never delete remote file if user restored/created it locally during scan
-        const toDelete: SyncPlanItem[] = [];
-        for (const b of batch) {
-          if (!ctx.isCurrent()) break;
-          const localDiskPath = b.local?.path ?? b.path;
-          if (await ctx.exists(localDiskPath)) {
-            stats.skipped++;
-            this.addLog("warn", t("engine.deleteRemoteSkippedRestored", { path: b.path }));
-          } else {
-            toDelete.push(b);
-          }
-        }
-
-        if (toDelete.length > 0 && ctx.isCurrent()) {
-          const remotePaths = toDelete.map((b) => b.remotePath);
-          try {
-            await this.client.deleteFiles(remotePaths);
-            if (!ctx.isCurrent()) break;
-            const deletedAt = Date.now();
-            for (const b of toDelete) {
-              const plainHash = b.manifest
-                ? getBaselinePlainMd5(b.manifest, settings.enableE2EE)
-                : !settings.enableE2EE && b.remote?.md5
-                  ? b.remote.md5.toLowerCase()
-                  : undefined;
-              const deletedSize =
-                b.manifest?.size ?? (!settings.enableE2EE ? b.remote?.size : undefined);
-              const deletedFsId =
-                b.remote?.fsId !== undefined
-                  ? String(b.remote.fsId)
-                  : b.manifest?.fsId !== undefined
-                    ? String(b.manifest.fsId)
-                    : undefined;
-              this.tombstones.recordDeletion(b.path, {
-                deletedAt,
-                deletedHash: plainHash,
-                deletedSize,
-                deletedFsId,
-                deletedMtime: b.manifest?.mtime ?? b.remote?.mtime
-              });
-              this.manifest.delete(b.path);
-            }
-            completedMutations += toDelete.length;
-            stats.deleted += toDelete.length;
-            if (toDelete.length === 1) {
-              this.addLog("info", t("engine.deleteRemoteSuccess", { path: toDelete[0].path }));
-            } else {
-              this.addLog("info", t("engine.batchDeleteRemoteSuccess", { count: toDelete.length }));
-            }
-          } catch (err: unknown) {
-            stats.errors += toDelete.length;
-            const msg = err instanceof Error ? err.message : String(err);
-            this.addLog(
-              "error",
-              t("engine.itemFailed", { path: toDelete.map((b) => b.path).join(", ") }),
-              msg
-            );
-          }
-        }
-
-        if (ctx.isCurrent()) {
-          processed += batch.length;
-          this.setState("syncing", t("engine.syncProgress", { done: processed, total: totalOps }));
-          await this.tryCheckpoint(ctx, processed, totalOps);
-        }
-      }
-
-      const runQueuedPhase = async (items: SyncPlanItem[]): Promise<void> => {
-        if (items.length === 0 || !ctx.isCurrent()) return;
-
-        const tasks = items.map((item) =>
-          ctx.queue.add(async () => {
-            if (!ctx.isCurrent()) return;
-            try {
-              const outcome = await this.executePlanItem(
-                item,
-                settings,
-                prefetchedMetas,
-                remoteFiles,
-                ensuredDirs,
-                ctx
-              );
-              if (!ctx.isCurrent()) return;
-              if (outcome === "uploaded") {
-                stats.uploaded++;
-                completedMutations++;
-              } else if (outcome === "downloaded") {
-                stats.downloaded++;
-                completedMutations++;
-              } else if (outcome === "deleted") {
-                stats.deleted++;
-                completedMutations++;
-              } else if (outcome === "conflict") {
-                stats.conflicts++;
-                completedMutations++;
-              } else if (outcome === "skipped") {
-                stats.skipped++;
-              } else if (outcome === "manifest") {
-                completedMutations++;
-              }
-            } catch (err: unknown) {
-              if (err instanceof BridgeDeadlockError || err instanceof QueueCancelledError) {
-                return;
-              }
-              if (!ctx.isCurrent()) return;
-              stats.errors++;
-              const msg = err instanceof Error ? err.message : String(err);
-              this.addLog("error", t("engine.itemFailed", { path: item.path }), msg);
-            } finally {
-              if (ctx.isCurrent()) {
-                processed++;
-                this.setState("syncing", t("engine.syncProgress", { done: processed, total: totalOps }));
-                await this.tryCheckpoint(ctx, processed, totalOps);
-              }
-            }
-          })
-        );
-
-        const phasePromise = Promise.all(tasks);
-        phasePromise.catch(() => {});
-
-        await Promise.race([phasePromise, ctx.abortPromise]);
-        if (!ctx.bridgeDead) {
-          await ctx.queue.waitAll();
-        }
-      };
+      await this.executeRemoteDeletes(remoteDeleteItems, run);
 
       // Phase 2: Complete all DELETE_LOCAL before any DOWNLOAD/UPLOAD/CONFLICT
-      await runQueuedPhase(localDeleteItems);
+      await this.executeQueuedPhase(localDeleteItems, run, prefetchedMetas, remoteFiles);
 
       // Phase 3: Execute concurrent UPLOAD / DOWNLOAD / CONFLICT / DELETE_CONFLICT / manifest updates
-      await runQueuedPhase(otherItems);
+      await this.executeQueuedPhase(otherItems, run, prefetchedMetas, remoteFiles);
 
       // Step 5: Flush cloud tombstone shard (if dirty), GC retired peer shards, save cache, manifest & settings
-      if (this.tombstones.isOwnShardPendingUpload()) {
-        try {
-          await this.flushOwnTombstoneShard(cleanBase, currentDeviceId, settings);
-        } catch (err: unknown) {
-          stats.errors++;
-          const detail = sanitizeErrorMessage(err instanceof Error ? err.message : String(err));
-          this.addLog("warn", t("engine.tombstoneUploadFailed", { detail }));
-        }
-      }
-      await this.cleanupRetiredTombstoneShards(tombstoneShards, currentDeviceId, ctx);
-      if (this.tombstones.isDirty()) {
-        await this.tombstones.save();
-      }
-
-      this.manifest.setRemoteBasePath(cleanBase);
-      this.manifest.updateLastSyncTime();
-      await this.manifest.save();
-      runSucceeded = true;
+      await this.flushTombstonesAndSaveManifest(run, tombstoneShards, true);
+      run.runSucceeded = true;
 
       // Write lastSyncTime onto the LIVE settings object so we never clobber
       // refreshed OAuth tokens or user edits made while sync was running.
@@ -1533,18 +1169,7 @@ export class SyncEngine {
       latestSettings.lastSyncTime = Date.now();
       await this.saveSettings(latestSettings);
 
-      const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
-      const summary = t("engine.summary", {
-        elapsed,
-        uploaded: stats.uploaded,
-        downloaded: stats.downloaded,
-        deleted: stats.deleted,
-        conflicts: stats.conflicts,
-        skipped: stats.skipped,
-        errors: stats.errors
-      });
-      this.addLog(stats.errors > 0 ? "warn" : "success", summary);
-
+      this.logRunSummary(run);
       this.setState("idle", t("engine.stateComplete"));
       return { success: stats.errors === 0, stats };
     } catch (err: unknown) {
@@ -1564,35 +1189,545 @@ export class SyncEngine {
         manifestCorrupted: this.lastRunManifestCorrupted || undefined
       };
     } finally {
-      ctx.queue.clear();
-      // Best-effort flush of completed items if bridge is still responsive.
-      // Never persist an empty baseline reset if the run aborted before completing any mutation.
-      const shouldSkipResetFlush = manifestResetThisRun && completedMutations === 0 && !runSucceeded;
-      if (!ctx.bridgeDead && !shouldSkipResetFlush && this.manifest.isDirty()) {
-        this.manifest.setRemoteBasePath(cleanBase);
-        this.manifest.updateLastSyncTime();
-        try {
-          await this.manifest.save();
-        } catch (saveErr: unknown) {
-          const detail = sanitizeErrorMessage(
-            saveErr instanceof Error ? saveErr.message : String(saveErr)
+      await this.cleanupRunState(run);
+    }
+  }
+
+  // ── executeSyncRun phase helpers ─────────────────────────────────────────
+
+  private async loadRunBaseline(
+    ctx: SyncRunContext,
+    cleanBase: string,
+    currentDeviceId: string
+  ): Promise<void> {
+    this.setState("preparing", t("engine.loadingManifest"));
+    try {
+      await this.manifest.load();
+      await this.tombstones.load();
+    } catch (err: unknown) {
+      if (err instanceof OperationTimeoutError && err.kind === "vault") {
+        const alive = await this.probeBridgeHealth(ctx);
+        if (!alive) {
+          const deadlockErr = ctx.bridgeError ?? new BridgeDeadlockError(t("engine.bridgeDeadlock"));
+          ctx.abortRun(deadlockErr);
+          throw deadlockErr;
+        }
+      }
+      if (err instanceof Error && err.message === t("engine.manifestCorrupted")) {
+        this.lastRunManifestCorrupted = true;
+      }
+      throw err;
+    }
+
+    if (this.manifest.wasRecoveredFromBackup()) {
+      this.addLog("warn", t("engine.manifestRecoveredFromBackup"));
+    }
+
+    this.tombstones.ensureRemoteBase(cleanBase, currentDeviceId);
+  }
+
+  /**
+   * Guard against remoteBasePath changes: reset the stale baseline so local
+   * files are never wiped. Returns true when the baseline was reset.
+   */
+  private async resolveRemoteBaseChange(cleanBase: string): Promise<boolean> {
+    const expectedPrefix = `${cleanBase}/`;
+    const existingManifestFiles = this.manifest.getAll();
+    const existingManifestKeys = Object.keys(existingManifestFiles);
+    const savedBase = this.manifest.getRemoteBasePath();
+
+    if (existingManifestKeys.length > 0) {
+      let baseChanged = false;
+      let previousBaseLabel = savedBase ? normalizeRemoteBase(savedBase) || "/" : "";
+
+      if (savedBase !== undefined) {
+        baseChanged = normalizeRemoteBase(savedBase) !== cleanBase;
+      } else {
+        // Strict exact path check (`${expectedPrefix}${k}`) catches parent-dir switches
+        // like `/apps/obsidian_vault` -> `/apps`, unlike a loose startsWith check.
+        const anyExactMatch = existingManifestKeys.some((k) => {
+          const rp = existingManifestFiles[k]?.remotePath;
+          return (
+            typeof rp === "string" &&
+            rp.normalize("NFC") === `${expectedPrefix}${k.normalize("NFC")}`
           );
-          this.addLog("error", t("engine.manifestSaveFailed", { detail }));
+        });
+        if (!anyExactMatch) {
+          baseChanged = true;
+          const sample = existingManifestFiles[existingManifestKeys[0]];
+          if (sample && typeof sample.remotePath === "string" && sample.remotePath.endsWith(`/${sample.path}`)) {
+            previousBaseLabel = sample.remotePath.slice(0, -(sample.path.length + 1)) || "/";
+          } else {
+            previousBaseLabel = "(previous)";
+          }
         }
       }
-      if (!ctx.bridgeDead && this.tombstones.isDirty()) {
+
+      if (baseChanged) {
+        this.addLog(
+          "warn",
+          t("engine.remoteBaseChanged", {
+            previous: previousBaseLabel || "/",
+            current: cleanBase
+          })
+        );
+        this.manifest.resetForRemoteBase(cleanBase);
+        return true;
+      }
+      this.manifest.setRemoteBasePath(cleanBase);
+      return false;
+    }
+    this.manifest.setRemoteBasePath(cleanBase);
+    return false;
+  }
+
+  /**
+   * Exclude case-colliding remote paths (and matching local/manifest entries)
+   * from planning, returning the filtered manifest view.
+   */
+  private excludeCaseCollisions(
+    localFiles: Map<string, LocalFileInfo>,
+    activeManifestFiles: Record<string, ManifestItem>,
+    caseCollisions: string[][],
+    stats: SyncStats
+  ): Record<string, ManifestItem> {
+    const collidedLowerKeys = new Set<string>();
+    for (const group of caseCollisions) {
+      stats.errors++;
+      this.addLog("error", t("engine.caseCollisionSkipped", { paths: group.join(", ") }));
+      for (const p of group) {
+        collidedLowerKeys.add(p.toLowerCase());
+      }
+    }
+
+    if (collidedLowerKeys.size === 0) {
+      return activeManifestFiles;
+    }
+
+    for (const key of Array.from(localFiles.keys())) {
+      if (collidedLowerKeys.has(key.toLowerCase())) {
+        localFiles.delete(key);
+      }
+    }
+    const filteredManifest: Record<string, ManifestItem> = {};
+    for (const [k, v] of Object.entries(activeManifestFiles)) {
+      if (!collidedLowerKeys.has(k.toLowerCase())) {
+        filteredManifest[k] = v;
+      }
+    }
+    return filteredManifest;
+  }
+
+  /**
+   * Step 3.5: Bidirectional mass-deletion safety circuit breaker.
+   * Tombstone-verified local deletions are explicitly corroborated by another device's
+   * deletion record and flow smoothly to local .trash; unverified disappearances stay
+   * strictly guarded.
+   */
+  private evaluateMassDeleteGuard(
+    plans: SyncPlanItem[],
+    activeManifestFiles: Record<string, ManifestItem>,
+    localFiles: Map<string, LocalFileInfo>,
+    remoteFiles: Map<string, RemoteFileInfo>,
+    stats: SyncStats,
+    options: SyncRunOptions
+  ): { trackedCount: number; abort?: SyncRunResult } {
+    let trackedCount = 0;
+    for (const k of Object.keys(activeManifestFiles)) {
+      if (!this.filter.shouldIgnore(k, false)) {
+        trackedCount++;
+      }
+    }
+    const localDeletePlans = plans.filter((p) => p.action === "DELETE_LOCAL");
+    const unverifiedLocalDeleteCount = localDeletePlans.filter((p) => !p.tombstoneVerified).length;
+    const verifiedLocalDeleteCount = localDeletePlans.length - unverifiedLocalDeleteCount;
+    const remoteDeleteCount = plans.filter((p) => p.action === "DELETE_REMOTE").length;
+
+    if (verifiedLocalDeleteCount > 0) {
+      this.addLog(
+        "info",
+        t("engine.tombstoneVerifiedDeletes", { count: verifiedLocalDeleteCount })
+      );
+    }
+
+    const localWipeEmptyRemote =
+      trackedCount >= this.emptySideGuardMinManifest &&
+      remoteFiles.size === 0 &&
+      unverifiedLocalDeleteCount >= this.emptySideGuardMinManifest;
+    const localWipeMass =
+      unverifiedLocalDeleteCount >= this.massDeleteMinCount &&
+      trackedCount > 0 &&
+      unverifiedLocalDeleteCount / trackedCount >= this.massDeleteRatio;
+
+    const remoteWipeEmptyLocal =
+      trackedCount >= this.emptySideGuardMinManifest &&
+      localFiles.size === 0 &&
+      remoteDeleteCount >= this.emptySideGuardMinManifest;
+    const remoteWipeMass =
+      remoteDeleteCount >= this.massDeleteMinCount &&
+      trackedCount > 0 &&
+      remoteDeleteCount / trackedCount >= this.massDeleteRatio;
+
+    if (localWipeEmptyRemote || localWipeMass) {
+      if (options.bypassMassDeleteGuard) {
+        this.addLog("warn", t("engine.massDeleteBypassed"));
+      } else {
+        const msg = t("engine.massDeleteLocalAborted", {
+          count: unverifiedLocalDeleteCount,
+          total: trackedCount,
+          remoteCount: remoteFiles.size
+        });
+        this.lastRunMassDeleteAborted = true;
+        this.addLog("error", msg);
+        this.setState("error", msg);
+        return { trackedCount, abort: { success: false, stats, massDeleteAborted: true } };
+      }
+    }
+
+    if (remoteWipeEmptyLocal || remoteWipeMass) {
+      if (options.bypassMassDeleteGuard) {
+        this.addLog("warn", t("engine.massDeleteBypassed"));
+      } else {
+        const msg = t("engine.massDeleteRemoteAborted", {
+          count: remoteDeleteCount,
+          total: trackedCount,
+          localCount: localFiles.size
+        });
+        this.lastRunMassDeleteAborted = true;
+        this.addLog("error", msg);
+        this.setState("error", msg);
+        return { trackedCount, abort: { success: false, stats, massDeleteAborted: true } };
+      }
+    }
+
+    return { trackedCount };
+  }
+
+  /**
+   * Step 3.6: Layer 3 stale-device & empty-baseline wakeup guard.
+   * May abort the run or rewrite the plan according to the user's resolution choice.
+   */
+  private applyStaleDeviceGuard(
+    initialPlans: SyncPlanItem[],
+    remoteFiles: Map<string, RemoteFileInfo>,
+    trackedCount: number,
+    stats: SyncStats,
+    options: SyncRunOptions,
+    settings: BaiduSyncSettings
+  ): { plans: SyncPlanItem[]; abort?: SyncRunResult } {
+    let plans = initialPlans;
+    const unexplainedLocalOnlyUploads = plans.filter((p) => p.action === "UPLOAD" && !p.remote);
+    const staleThresholdDays =
+      typeof settings.staleSyncThresholdDays === "number" && Number.isFinite(settings.staleSyncThresholdDays)
+        ? Math.max(0, settings.staleSyncThresholdDays)
+        : 30;
+    const lastSyncTime = this.manifest.getLastSyncTime();
+    const elapsedSinceLastSync = lastSyncTime > 0 ? Math.max(0, Date.now() - lastSyncTime) : 0;
+    const staleDays = Math.floor(elapsedSinceLastSync / 86_400_000);
+
+    const isEmptyBaselineToPopulatedRemote =
+      trackedCount === 0 &&
+      remoteFiles.size > 0 &&
+      unexplainedLocalOnlyUploads.length > 0;
+    const isStaleDeviceWithUploads =
+      staleThresholdDays > 0 &&
+      lastSyncTime > 0 &&
+      elapsedSinceLastSync >= staleThresholdDays * 86_400_000 &&
+      unexplainedLocalOnlyUploads.length > 0;
+
+    if (isEmptyBaselineToPopulatedRemote || isStaleDeviceWithUploads) {
+      if (!options.staleResolution) {
+        const samplePaths = unexplainedLocalOnlyUploads.slice(0, 5).map((p) => p.path);
+        this.lastRunStaleGuardAborted = true;
+        this.lastStaleGuardInfo = {
+          reason: isEmptyBaselineToPopulatedRemote ? "empty-baseline" : "stale-days",
+          uploadCount: unexplainedLocalOnlyUploads.length,
+          remoteCount: remoteFiles.size,
+          staleDays,
+          samplePaths
+        };
+        const msg = isEmptyBaselineToPopulatedRemote
+          ? t("engine.staleGuardEmptyBaselineAborted", {
+              uploadCount: unexplainedLocalOnlyUploads.length,
+              remoteCount: remoteFiles.size
+            })
+          : t("engine.staleGuardOfflineAborted", {
+              days: staleDays,
+              uploadCount: unexplainedLocalOnlyUploads.length
+            });
+        const detail = samplePaths.length > 0 ? samplePaths.join(", ") : undefined;
+        this.addLog("error", msg, detail);
+        this.setState("error", msg);
+        return { plans, abort: { success: false, stats, staleGuardAborted: true } };
+      }
+
+      if (options.staleResolution === "trust-cloud") {
+        let trashedLocalOnly = 0;
+        let restoredRemoteDeletes = 0;
+        plans = plans.map((p) => {
+          if (p.action === "UPLOAD" && !p.remote) {
+            trashedLocalOnly++;
+            return {
+              ...p,
+              action: "DELETE_LOCAL",
+              tombstoneVerified: true,
+              reason: t("plan.trustCloudTrashLocal")
+            };
+          }
+          if (p.action === "DELETE_REMOTE" && !p.local && p.remote) {
+            restoredRemoteDeletes++;
+            return {
+              ...p,
+              action: "DOWNLOAD",
+              reason: t("plan.trustCloudRestoreRemote")
+            };
+          }
+          return p;
+        });
+        this.addLog(
+          "warn",
+          t("engine.staleTrustCloudApplied", {
+            trashed: trashedLocalOnly,
+            restored: restoredRemoteDeletes
+          })
+        );
+      } else if (options.staleResolution === "merge-upload") {
+        this.addLog(
+          "warn",
+          t("engine.staleMergeUploadApplied", {
+            count: unexplainedLocalOnlyUploads.length
+          })
+        );
+      }
+    }
+
+    return { plans };
+  }
+
+  /**
+   * Flush this device's tombstone shard, GC retired peer shards and persist
+   * manifest/tombstone state. Used both on the no-op fast path and at run end.
+   */
+  private async flushTombstonesAndSaveManifest(
+    run: ExecuteRunState,
+    tombstoneShards: RemoteTombstoneShardRef[],
+    forceManifestSave: boolean
+  ): Promise<void> {
+    if (this.tombstones.isOwnShardPendingUpload()) {
+      try {
+        await this.flushOwnTombstoneShard(run.cleanBase, run.currentDeviceId, run.settings);
+      } catch (err: unknown) {
+        run.stats.errors++;
+        const detail = sanitizeErrorMessage(err instanceof Error ? err.message : String(err));
+        this.addLog("warn", t("engine.tombstoneUploadFailed", { detail }));
+      }
+    }
+    await this.cleanupRetiredTombstoneShards(tombstoneShards, run.currentDeviceId, run.ctx);
+    if (this.tombstones.isDirty()) {
+      await this.tombstones.save();
+    }
+    if (forceManifestSave || this.manifest.isDirty()) {
+      this.manifest.setRemoteBasePath(run.cleanBase);
+      this.manifest.updateLastSyncTime();
+      await this.manifest.save();
+    }
+  }
+
+  /** Phase 1: batched remote deletions with local-existence TOCTOU guard + tombstone recording. */
+  private async executeRemoteDeletes(items: SyncPlanItem[], run: ExecuteRunState): Promise<void> {
+    const { ctx, settings, stats, progress } = run;
+    for (let i = 0; i < items.length; i += DELETE_BATCH_SIZE) {
+      if (!ctx.isCurrent()) break;
+      const batch = items.slice(i, i + DELETE_BATCH_SIZE);
+
+      // TOCTOU check: never delete remote file if user restored/created it locally during scan
+      const toDelete: SyncPlanItem[] = [];
+      for (const b of batch) {
+        if (!ctx.isCurrent()) break;
+        const localDiskPath = b.local?.path ?? b.path;
+        if (await ctx.exists(localDiskPath)) {
+          stats.skipped++;
+          this.addLog("warn", t("engine.deleteRemoteSkippedRestored", { path: b.path }));
+        } else {
+          toDelete.push(b);
+        }
+      }
+
+      if (toDelete.length > 0 && ctx.isCurrent()) {
+        const remotePaths = toDelete.map((b) => b.remotePath);
         try {
-          await this.tombstones.save();
-        } catch {
-          // Best-effort cache flush; cloud shards remain authoritative
+          await this.client.deleteFiles(remotePaths);
+          if (!ctx.isCurrent()) break;
+          const deletedAt = Date.now();
+          for (const b of toDelete) {
+            const plainHash = b.manifest
+              ? getBaselinePlainMd5(b.manifest, settings.enableE2EE)
+              : !settings.enableE2EE && b.remote?.md5
+                ? b.remote.md5.toLowerCase()
+                : undefined;
+            const deletedSize =
+              b.manifest?.size ?? (!settings.enableE2EE ? b.remote?.size : undefined);
+            const deletedFsId =
+              b.remote?.fsId !== undefined
+                ? String(b.remote.fsId)
+                : b.manifest?.fsId !== undefined
+                  ? String(b.manifest.fsId)
+                  : undefined;
+            this.tombstones.recordDeletion(b.path, {
+              deletedAt,
+              deletedHash: plainHash,
+              deletedSize,
+              deletedFsId,
+              deletedMtime: b.manifest?.mtime ?? b.remote?.mtime
+            });
+            this.manifest.delete(b.path);
+          }
+          progress.completedMutations += toDelete.length;
+          stats.deleted += toDelete.length;
+          if (toDelete.length === 1) {
+            this.addLog("info", t("engine.deleteRemoteSuccess", { path: toDelete[0].path }));
+          } else {
+            this.addLog("info", t("engine.batchDeleteRemoteSuccess", { count: toDelete.length }));
+          }
+        } catch (err: unknown) {
+          stats.errors += toDelete.length;
+          const msg = err instanceof Error ? err.message : String(err);
+          this.addLog(
+            "error",
+            t("engine.itemFailed", { path: toDelete.map((b) => b.path).join(", ") }),
+            msg
+          );
         }
       }
-      if (this.activeRunId === runId) {
-        this.activeRunId = null;
+
+      if (ctx.isCurrent()) {
+        progress.processed += batch.length;
+        this.setState("syncing", t("engine.syncProgress", {
+          done: progress.processed,
+          total: progress.totalOps
+        }));
+        await this.tryCheckpoint(ctx, progress.processed, progress.totalOps);
       }
-      if (this.activeCtx === ctx) {
-        this.activeCtx = null;
+    }
+  }
+
+  /** Phases 2 & 3: queue-driven concurrent execution of plan items. */
+  private async executeQueuedPhase(
+    items: SyncPlanItem[],
+    run: ExecuteRunState,
+    prefetchedMetas: Map<string, BaiduFileMeta>,
+    remoteFiles: Map<string, RemoteFileInfo>
+  ): Promise<void> {
+    const { ctx, settings, stats, progress, ensuredDirs } = run;
+    if (items.length === 0 || !ctx.isCurrent()) return;
+
+    const tasks = items.map((item) =>
+      ctx.queue.add(async () => {
+        if (!ctx.isCurrent()) return;
+        try {
+          const outcome = await this.executePlanItem(
+            item,
+            settings,
+            prefetchedMetas,
+            remoteFiles,
+            ensuredDirs,
+            ctx
+          );
+          if (!ctx.isCurrent()) return;
+          if (outcome === "uploaded") {
+            stats.uploaded++;
+            progress.completedMutations++;
+          } else if (outcome === "downloaded") {
+            stats.downloaded++;
+            progress.completedMutations++;
+          } else if (outcome === "deleted") {
+            stats.deleted++;
+            progress.completedMutations++;
+          } else if (outcome === "conflict") {
+            stats.conflicts++;
+            progress.completedMutations++;
+          } else if (outcome === "skipped") {
+            stats.skipped++;
+          } else if (outcome === "manifest") {
+            progress.completedMutations++;
+          }
+        } catch (err: unknown) {
+          if (err instanceof BridgeDeadlockError || err instanceof QueueCancelledError) {
+            return;
+          }
+          if (!ctx.isCurrent()) return;
+          stats.errors++;
+          const msg = err instanceof Error ? err.message : String(err);
+          this.addLog("error", t("engine.itemFailed", { path: item.path }), msg);
+        } finally {
+          if (ctx.isCurrent()) {
+            progress.processed++;
+            this.setState("syncing", t("engine.syncProgress", {
+              done: progress.processed,
+              total: progress.totalOps
+            }));
+            await this.tryCheckpoint(ctx, progress.processed, progress.totalOps);
+          }
+        }
+      })
+    );
+
+    const phasePromise = Promise.all(tasks);
+    phasePromise.catch(() => {});
+
+    await Promise.race([phasePromise, ctx.abortPromise]);
+    if (!ctx.bridgeDead) {
+      await ctx.queue.waitAll();
+    }
+  }
+
+  private logRunSummary(run: ExecuteRunState): void {
+    const elapsed = ((Date.now() - run.startTime) / 1000).toFixed(1);
+    const { stats } = run;
+    const summary = t("engine.summary", {
+      elapsed,
+      uploaded: stats.uploaded,
+      downloaded: stats.downloaded,
+      deleted: stats.deleted,
+      conflicts: stats.conflicts,
+      skipped: stats.skipped,
+      errors: stats.errors
+    });
+    this.addLog(stats.errors > 0 ? "warn" : "success", summary);
+  }
+
+  /** Best-effort persistence & active-run release executed in the run's finally block. */
+  private async cleanupRunState(run: ExecuteRunState): Promise<void> {
+    const { ctx, cleanBase, runId, progress } = run;
+    ctx.queue.clear();
+    // Best-effort flush of completed items if bridge is still responsive.
+    // Never persist an empty baseline reset if the run aborted before completing any mutation.
+    const shouldSkipResetFlush =
+      run.manifestReset && progress.completedMutations === 0 && !run.runSucceeded;
+    if (!ctx.bridgeDead && !shouldSkipResetFlush && this.manifest.isDirty()) {
+      this.manifest.setRemoteBasePath(cleanBase);
+      this.manifest.updateLastSyncTime();
+      try {
+        await this.manifest.save();
+      } catch (saveErr: unknown) {
+        const detail = sanitizeErrorMessage(
+          saveErr instanceof Error ? saveErr.message : String(saveErr)
+        );
+        this.addLog("error", t("engine.manifestSaveFailed", { detail }));
       }
+    }
+    if (!ctx.bridgeDead && this.tombstones.isDirty()) {
+      try {
+        await this.tombstones.save();
+      } catch {
+        // Best-effort cache flush; cloud shards remain authoritative
+      }
+    }
+    if (this.activeRunId === runId) {
+      this.activeRunId = null;
+    }
+    if (this.activeCtx === ctx) {
+      this.activeCtx = null;
     }
   }
 

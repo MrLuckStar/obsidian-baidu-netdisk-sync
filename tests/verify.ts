@@ -22,8 +22,10 @@ import {
 } from "../src/sync/tombstone";
 import { SyncEngine, VaultSyncBridge, normalizeAndValidateRemoteBasePath } from "../src/sync/engine";
 import { OperationTimeoutError } from "../src/sync/timeout";
+import type { App } from "obsidian";
 import { BaiduSyncSettings, DEFAULT_SETTINGS } from "../src/settings/settings";
-import { exportEncryptedConfig, importEncryptedConfig } from "../src/crypto/configShare";
+import { CredentialStore, SECRET_FIELDS } from "../src/settings/credentials";
+import { exportEncryptedConfig, importEncryptedConfig, uint8ArrayToBase64, MIN_PIN_LENGTH } from "../src/crypto/configShare";
 import {
   encryptData,
   decryptData,
@@ -497,7 +499,151 @@ async function testConfigShare() {
   const fakePlain = Buffer.from(JSON.stringify({ remoteBasePath: "/hacked" })).toString("base64");
   await assert.rejects(() => importEncryptedConfig(`BDSYNC:v1:${fakePlain}`, "AnyPin"));
 
+  // Export rejects weak PIN (shorter than MIN_PIN_LENGTH)
+  assert.strictEqual(MIN_PIN_LENGTH, 8);
+  await assert.rejects(
+    () => exportEncryptedConfig(dummySettings, "short"),
+    "export must reject PIN shorter than 8 characters"
+  );
+
+  // Import must still accept legacy pairing codes encrypted with a short PIN (<= v1.2.0)
+  {
+    const legacyPin = "pin999";
+    const legacyPayload = JSON.stringify({
+      appKey: "k",
+      appSecret: "s",
+      accessToken: "t",
+      refreshToken: "r",
+      tokenExpiresAt: 1700000000000,
+      remoteBasePath: "/apps/legacy_sync",
+      syncObsidianConfig: true,
+      syncPlugins: false,
+      syncThemes: false,
+      ignoredPatterns: "",
+      concurrency: 3,
+      enableE2EE: false
+    });
+    const rawBytes = new TextEncoder().encode(legacyPayload);
+    const rawBuf = rawBytes.buffer.slice(
+      rawBytes.byteOffset,
+      rawBytes.byteOffset + rawBytes.byteLength
+    ) as ArrayBuffer;
+    const encBuf = await encryptData(rawBuf, legacyPin, { ephemeralMasterSalt: true });
+    const legacyCode = `BDSYNC:v1:${uint8ArrayToBase64(new Uint8Array(encBuf))}`;
+
+    const legacyImported = await importEncryptedConfig(legacyCode, legacyPin);
+    assert.strictEqual(legacyImported.remoteBasePath, "/apps/legacy_sync");
+    assert.strictEqual(legacyImported.appKey, "k");
+    // Non-empty is still required on import
+    await assert.rejects(() => importEncryptedConfig(legacyCode, "   "));
+  }
+
   console.log("   ConfigShare tests passed!");
+}
+
+function testCredentialStore() {
+  console.log("-> Testing CredentialStore (keychain diff persist, null-read safety, legacy migration, data.json stripping)...");
+
+  const createFakeKeychain = () => {
+    const map = new Map<string, string>();
+    const writes: Array<{ id: string; value: string }> = [];
+    let setCalls = 0;
+    let readable = true;
+    const fakeApp = {
+      secretStorage: {
+        getSecret: (id: string) => (readable ? map.get(id) ?? null : null),
+        setSecret: (id: string, value: string) => {
+          setCalls += 1;
+          writes.push({ id, value });
+          map.set(id, value);
+        },
+        listSecrets: () => Array.from(map.keys())
+      }
+    } as unknown as App;
+    return {
+      creds: new CredentialStore(fakeApp),
+      map,
+      writes,
+      setCalls: () => setCalls,
+      resetSetCalls: () => {
+        setCalls = 0;
+        writes.length = 0;
+      },
+      setReadable: (value: boolean) => {
+        readable = value;
+      }
+    };
+  };
+
+  {
+    const kc = createFakeKeychain();
+    const legacy: Partial<BaiduSyncSettings> = {
+      appKey: "legacy-app-key",
+      appSecret: "legacy-app-secret",
+      accessToken: "legacy-access-token",
+      refreshToken: "legacy-refresh-token",
+      e2eePassword: "legacy-e2ee-password"
+    };
+
+    assert.strictEqual(kc.creds.migrateLegacy(legacy), true, "legacy plaintext must be migrated to keychain");
+    for (const field of SECRET_FIELDS) {
+      assert.strictEqual(kc.creds.get(field), legacy[field], `${field} must live in keychain`);
+    }
+    assert.strictEqual(kc.setCalls(), SECRET_FIELDS.length, "migration must write each empty slot exactly once");
+
+    const settings: BaiduSyncSettings = { ...DEFAULT_SETTINGS, ...legacy };
+    kc.creds.hydrate(settings);
+    assert.strictEqual(settings.accessToken, "legacy-access-token", "hydrate must restore in-memory value");
+
+    const safe = kc.creds.stripSecrets(settings);
+    for (const field of SECRET_FIELDS) {
+      assert.strictEqual(field in safe, false, `${field} must never be written to data.json`);
+    }
+    assert.strictEqual(safe.remoteBasePath, DEFAULT_SETTINGS.remoteBasePath, "non-secret settings must survive");
+
+    legacy.appKey = "attacker-key";
+    assert.strictEqual(kc.creds.migrateLegacy(legacy), false, "migration must not overwrite existing keychain values");
+    assert.strictEqual(kc.creds.get("appKey"), "legacy-app-key", "keychain value must remain unchanged");
+
+    // Unchanged secrets must not trigger any keychain writes
+    kc.resetSetCalls();
+    kc.creds.persist(settings);
+    assert.strictEqual(kc.setCalls(), 0, "persist must skip unchanged secrets");
+
+    // Transient keychain read failure (null) must never wipe the in-memory credential
+    kc.setReadable(false);
+    kc.creds.hydrate(settings);
+    assert.strictEqual(settings.accessToken, "legacy-access-token", "null read must not overwrite in-memory secret");
+
+    // ...and must not treat the unreadable slot as "user cleared it"
+    settings.appSecret = "";
+    kc.resetSetCalls();
+    kc.creds.persist(settings);
+    assert.strictEqual(
+      kc.writes.some((w) => w.value === ""),
+      false,
+      "null read must never be persisted as an empty secret"
+    );
+    assert.strictEqual(kc.map.get("baidu-netdisk-sync-app-secret"), "legacy-app-secret", "keychain secret must survive");
+
+    // Explicit user clear (readable, non-empty -> "") IS persisted
+    kc.setReadable(true);
+    kc.resetSetCalls();
+    kc.creds.persist(settings);
+    assert.strictEqual(kc.setCalls(), 1, "explicit clear must write the changed slot only");
+    assert.strictEqual(kc.map.get("baidu-netdisk-sync-app-secret"), "", "explicit clear must persist empty value");
+    assert.strictEqual(kc.map.get("baidu-netdisk-sync-access-token"), "legacy-access-token", "other secrets untouched");
+  }
+
+  // Fresh install: default empty settings must not create junk empty keychain entries
+  {
+    const kc = createFakeKeychain();
+    kc.creds.persist({ ...DEFAULT_SETTINGS });
+    assert.strictEqual(kc.setCalls(), 0, "fresh install must not write empty secrets into keychain");
+    assert.strictEqual(kc.map.size, 0, "fresh install must leave keychain untouched");
+  }
+
+  console.log("   CredentialStore tests passed!");
 }
 
 async function testBaiduProtocolAndSafety() {
@@ -2748,8 +2894,8 @@ async function testStaleDeviceDeletionDefenseSuite() {
       deviceId: "dev-aaaaaaaaaaaaaaaaaaaaaaaa",
       staleSyncThresholdDays: 45
     };
-    const code = await exportEncryptedConfig(srcSettings, "pin999");
-    const imported = await importEncryptedConfig(code, "pin999");
+    const code = await exportEncryptedConfig(srcSettings, "pin99999");
+    const imported = await importEncryptedConfig(code, "pin99999");
     assert.strictEqual(imported.staleSyncThresholdDays, 45);
     assert.strictEqual("deviceId" in imported, false, "deviceId MUST NEVER be exported in pairing payload");
   }
@@ -3231,6 +3377,7 @@ async function runAll() {
   await testAsyncQueueConcurrency();
   await testE2EEv2AndLegacyV1();
   await testConfigShare();
+  testCredentialStore();
   await testBaiduProtocolAndSafety();
   await testSyncEngineIntegration();
   await testBridgeDeadlockCheckpointsAndFastScan();

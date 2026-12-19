@@ -2,7 +2,6 @@ import { App, PluginSettingTab, Setting, Notice, SettingDefinitionItem } from "o
 import type BaiduSyncPlugin from "../main";
 import { ExportConfigModal, ImportConfigModal } from "../ui/configShareModal";
 import { DecryptMigrationModal } from "../ui/decryptMigrationModal";
-import { clearKeyCache } from "../crypto/e2ee";
 import { t } from "../i18n";
 
 export class BaiduSyncSettingTab extends PluginSettingTab {
@@ -23,6 +22,10 @@ export class BaiduSyncSettingTab extends PluginSettingTab {
 
   display(): void {
     this.renderSettings();
+  }
+
+  hide(): void {
+    this.plugin.flushScheduledSettingsSave();
   }
 
   private renderSettings(): void {
@@ -51,9 +54,9 @@ export class BaiduSyncSettingTab extends PluginSettingTab {
         text
           .setPlaceholder(t("settings.appKey.placeholder"))
           .setValue(this.plugin.settings.appKey)
-          .onChange(async (value) => {
+          .onChange((value) => {
             this.plugin.settings.appKey = value.trim();
-            await this.plugin.saveSettings();
+            this.plugin.scheduleSettingsSave();
           })
       );
 
@@ -65,9 +68,9 @@ export class BaiduSyncSettingTab extends PluginSettingTab {
         text
           .setPlaceholder(t("settings.appSecret.placeholder"))
           .setValue(this.plugin.settings.appSecret)
-          .onChange(async (value) => {
+          .onChange((value) => {
             this.plugin.settings.appSecret = value.trim();
-            await this.plugin.saveSettings();
+            this.plugin.scheduleSettingsSave();
           });
       });
 
@@ -164,9 +167,9 @@ export class BaiduSyncSettingTab extends PluginSettingTab {
         text
           .setPlaceholder("/apps/obsidian_vault")
           .setValue(this.plugin.settings.remoteBasePath)
-          .onChange(async (val) => {
+          .onChange((val) => {
             this.plugin.settings.remoteBasePath = val.trim();
-            await this.plugin.saveSettings();
+            this.plugin.scheduleSettingsSave();
           })
       );
 
@@ -232,9 +235,9 @@ export class BaiduSyncSettingTab extends PluginSettingTab {
         area.inputEl.addClass("baidu-sync-textarea");
         area
           .setValue(this.plugin.settings.ignoredPatterns)
-          .onChange(async (val) => {
+          .onChange((val) => {
             this.plugin.settings.ignoredPatterns = val;
-            await this.plugin.saveSettings();
+            this.plugin.scheduleSettingsSave();
           });
       });
 
@@ -257,9 +260,9 @@ export class BaiduSyncSettingTab extends PluginSettingTab {
         area
           .setPlaceholder(t("settings.localIgnoredPatterns.placeholder"))
           .setValue(this.plugin.settings.localIgnoredPatterns || "")
-          .onChange(async (val) => {
+          .onChange((val) => {
             this.plugin.settings.localIgnoredPatterns = val;
-            await this.plugin.saveSettings();
+            this.plugin.scheduleSettingsSave();
           });
       })
       .addButton((btn) =>
@@ -308,10 +311,10 @@ export class BaiduSyncSettingTab extends PluginSettingTab {
         text
           .setPlaceholder("10")
           .setValue(String(this.plugin.settings.syncIntervalMinutes))
-          .onChange(async (val) => {
+          .onChange((val) => {
             const num = parseInt(val, 10);
             this.plugin.settings.syncIntervalMinutes = isNaN(num) ? 0 : Math.max(0, num);
-            await this.plugin.saveSettings();
+            this.plugin.scheduleSettingsSave();
             this.plugin.resetInterval();
           })
       );
@@ -335,10 +338,10 @@ export class BaiduSyncSettingTab extends PluginSettingTab {
         text
           .setPlaceholder("5")
           .setValue(String(this.plugin.settings.syncDebounceSeconds || 5))
-          .onChange(async (val) => {
+          .onChange((val) => {
             const num = parseInt(val, 10);
             this.plugin.settings.syncDebounceSeconds = isNaN(num) ? 5 : Math.max(1, num);
-            await this.plugin.saveSettings();
+            this.plugin.scheduleSettingsSave();
           })
       );
 
@@ -365,10 +368,10 @@ export class BaiduSyncSettingTab extends PluginSettingTab {
         text
           .setPlaceholder("100")
           .setValue(String(this.plugin.settings.maxFileSizeMB))
-          .onChange(async (val) => {
+          .onChange((val) => {
             const num = parseInt(val, 10);
             this.plugin.settings.maxFileSizeMB = isNaN(num) ? 100 : Math.max(0, num);
-            await this.plugin.saveSettings();
+            this.plugin.scheduleSettingsSave();
           })
       );
 
@@ -379,10 +382,10 @@ export class BaiduSyncSettingTab extends PluginSettingTab {
         text
           .setPlaceholder("30")
           .setValue(String(this.plugin.settings.staleSyncThresholdDays ?? 30))
-          .onChange(async (val) => {
+          .onChange((val) => {
             const num = parseInt(val, 10);
             this.plugin.settings.staleSyncThresholdDays = isNaN(num) ? 30 : Math.max(0, num);
-            await this.plugin.saveSettings();
+            this.plugin.scheduleSettingsSave();
           })
       );
 
@@ -409,10 +412,11 @@ export class BaiduSyncSettingTab extends PluginSettingTab {
         text
           .setPlaceholder(t("settings.e2eePassword.placeholder"))
           .setValue(this.plugin.settings.e2eePassword)
-          .onChange(async (val) => {
+          .onChange((val) => {
             this.plugin.settings.e2eePassword = val;
-            clearKeyCache();
-            await this.plugin.saveSettings();
+            // Clear the derived-key cache only after typing settles so an
+            // in-flight sync keeps its cached key across keystrokes.
+            this.plugin.scheduleSettingsSave(true);
           });
       });
 

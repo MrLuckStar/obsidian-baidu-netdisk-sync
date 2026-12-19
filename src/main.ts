@@ -1,5 +1,6 @@
 import { Plugin, Notice, Platform, TAbstractFile, TFile, moment, requestUrl } from "obsidian";
 import { BaiduSyncSettings, DEFAULT_SETTINGS } from "./settings/settings";
+import { CredentialStore, SECRET_FIELDS } from "./settings/credentials";
 import { BaiduSyncSettingTab } from "./settings/settingsTab";
 import { BaiduOAuthManager } from "./baidu/oauth";
 import { BaiduClient } from "./baidu/client";
@@ -36,6 +37,7 @@ const obsidianHttpRequest: HttpRequestFn = async (param: HttpRequestParam): Prom
 
 export default class BaiduSyncPlugin extends Plugin {
   settings: BaiduSyncSettings = { ...DEFAULT_SETTINGS };
+  credentials!: CredentialStore;
   oauth!: BaiduOAuthManager;
   client!: BaiduClient;
   manifestMgr!: ManifestManager;
@@ -46,6 +48,9 @@ export default class BaiduSyncPlugin extends Plugin {
   private intervalId: number | null = null;
   private startupTimerId: number | null = null;
   private saveDebounceTimer: number | null = null;
+  private settingsSaveTimer: number | null = null;
+  private pendingE2eeCacheClear = false;
+  private saveQueue: Promise<void> = Promise.resolve();
   private pendingSaveSync = false;
   private ribbonIconEl: HTMLElement | null = null;
   private activeLogModal: SyncLogModal | null = null;
@@ -54,6 +59,7 @@ export default class BaiduSyncPlugin extends Plugin {
 
   async onload(): Promise<void> {
     initLocale(moment.locale());
+    this.credentials = new CredentialStore(this.app);
     await this.loadSettings();
 
     if (!isValidDeviceId(this.settings.deviceId)) {
@@ -72,7 +78,7 @@ export default class BaiduSyncPlugin extends Plugin {
       () => this.settings,
       async (s) => {
         this.settings = s;
-        await this.saveData(this.settings);
+        await this.saveSettings();
       },
       obsidianHttpRequest
     );
@@ -129,7 +135,7 @@ export default class BaiduSyncPlugin extends Plugin {
       () => this.settings,
       async (s) => {
         this.settings = s;
-        await this.saveData(this.settings);
+        await this.saveSettings();
       },
       this.client,
       this.manifestMgr,
@@ -224,6 +230,8 @@ export default class BaiduSyncPlugin extends Plugin {
       window.clearTimeout(this.saveDebounceTimer);
       this.saveDebounceTimer = null;
     }
+    // Flush any debounced settings edit before the plugin unloads
+    this.flushScheduledSettingsSave();
     this.unsubscribeRibbonState?.();
     this.unsubscribeRibbonState = undefined;
     this.statusBar?.destroy();
@@ -282,10 +290,65 @@ export default class BaiduSyncPlugin extends Plugin {
       ...DEFAULT_SETTINGS,
       ...(loaded ?? {})
     };
+
+    // v1.2.0 and earlier stored credentials in plaintext inside data.json.
+    // Migrate them to the OS keychain once, then rewrite data.json without them.
+    const hadLegacySecrets = SECRET_FIELDS.some((field) => {
+      const legacy = loaded?.[field];
+      return typeof legacy === "string" && legacy.length > 0;
+    });
+    const migrated = this.credentials.migrateLegacy(loaded);
+    this.credentials.hydrate(this.settings);
+    // Only touch keychain/data.json when something actually needs migrating or
+    // stripping; a normal startup should not rewrite any stored credentials.
+    if (migrated || hadLegacySecrets) {
+      await this.saveSettings();
+    }
   }
 
   async saveSettings(): Promise<void> {
-    await this.saveData(this.settings);
+    this.credentials.persist(this.settings);
+    const payload = this.credentials.stripSecrets(this.settings);
+    // Serialize disk writes so concurrent callers can never finish out of order
+    // and overwrite newer settings with an older snapshot.
+    const write = this.saveQueue.catch(() => undefined).then(() => this.saveData(payload));
+    this.saveQueue = write.catch(() => undefined);
+    await write;
+  }
+
+  /**
+   * Debounced save for text inputs in the settings tab. The in-memory settings
+   * object is updated immediately; only keychain/data.json persistence is delayed.
+   */
+  scheduleSettingsSave(clearE2eeCache = false, delayMs = 400): void {
+    if (clearE2eeCache) {
+      this.pendingE2eeCacheClear = true;
+    }
+    if (this.settingsSaveTimer !== null) {
+      window.clearTimeout(this.settingsSaveTimer);
+    }
+    this.settingsSaveTimer = window.setTimeout(() => {
+      this.settingsSaveTimer = null;
+      if (this.pendingE2eeCacheClear) {
+        this.pendingE2eeCacheClear = false;
+        clearKeyCache();
+      }
+      void this.saveSettings();
+    }, delayMs);
+  }
+
+  /** Persist a pending debounced settings edit immediately (no-op when none pending). */
+  flushScheduledSettingsSave(): void {
+    if (this.settingsSaveTimer === null && !this.pendingE2eeCacheClear) return;
+    if (this.settingsSaveTimer !== null) {
+      window.clearTimeout(this.settingsSaveTimer);
+      this.settingsSaveTimer = null;
+    }
+    if (this.pendingE2eeCacheClear) {
+      this.pendingE2eeCacheClear = false;
+      clearKeyCache();
+    }
+    void this.saveSettings();
   }
 
   resetInterval(): void {

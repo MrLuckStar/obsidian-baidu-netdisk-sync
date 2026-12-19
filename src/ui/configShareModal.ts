@@ -1,6 +1,6 @@
 import { App, Modal, Setting, Notice } from "obsidian";
 import type BaiduSyncPlugin from "../main";
-import { exportEncryptedConfig, importEncryptedConfig } from "../crypto/configShare";
+import { exportEncryptedConfig, importEncryptedConfig, MIN_PIN_LENGTH } from "../crypto/configShare";
 import { clearKeyCache } from "../crypto/e2ee";
 import { t } from "../i18n";
 
@@ -45,6 +45,10 @@ export class ExportConfigModal extends Modal {
         .onClick(async () => {
           if (!this.pin) {
             new Notice(t("modal.export.missingPinNotice"));
+            return;
+          }
+          if (this.pin.length < MIN_PIN_LENGTH) {
+            new Notice(t("configShare.weakPinExport"));
             return;
           }
           if (!this.plugin.settings.accessToken) {

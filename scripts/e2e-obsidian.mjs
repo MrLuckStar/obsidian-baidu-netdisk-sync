@@ -608,7 +608,7 @@ return {
 `
   );
 
-  const secretsToRedact = [...(preflight.secretHints || []), "E2EE_Test_Pass#2026", "E2ePin!2026"];
+  const secretsToRedact = [...(preflight.secretHints || []), "E2EE_Test_Pass#2026", "E2ePin!2026", `legacy-key-${runId}`];
   const originalSettingsSnapshot = preflight.snapshot;
 
   if (preflight.loadedVersion !== localManifest.version) {
@@ -759,6 +759,84 @@ return true;
       return {
         summary: `${d1.headingsCount} settings sections, statusBar="${d1.statusBarText}", 0 runtime errors`,
         ...d1
+      };
+    });
+
+    // ── D1b: Credential Keychain Isolation & Legacy Plaintext Migration ────
+    await runDomain("D1b", "Credential Keychain Storage, data.json Stripping & Legacy Migration", async () => {
+      const audit = obsidianEvalJson(
+        vaultName,
+        `
+${REMOTE_HELPER_JS}
+await sleep(300);
+const plugin = getPlugin();
+assertTrue(Boolean(app.secretStorage), "app.secretStorage must be available on this Obsidian version");
+const dir = app.vault.configDir + "/plugins/${PLUGIN_ID}";
+const raw = await app.vault.adapter.read(dir + "/data.json");
+const data = JSON.parse(raw);
+const secretFields = ["appKey", "appSecret", "accessToken", "refreshToken", "e2eePassword"];
+const leaked = secretFields.filter((k) => Object.prototype.hasOwnProperty.call(data, k));
+assertTrue(leaked.length === 0, "data.json must never contain credentials, leaked fields: " + leaked.join(","));
+
+const secretIds = {
+  appKey: "baidu-netdisk-sync-app-key",
+  appSecret: "baidu-netdisk-sync-app-secret",
+  accessToken: "baidu-netdisk-sync-access-token",
+  refreshToken: "baidu-netdisk-sync-refresh-token",
+  e2eePassword: "baidu-netdisk-sync-e2ee-password"
+};
+for (const field of secretFields) {
+  const expected = plugin.settings[field] || "";
+  const stored = app.secretStorage.getSecret(secretIds[field]);
+  assertTrue(
+    (stored || "") === expected,
+    "keychain mismatch for " + field + " (storedLen=" + (stored ? stored.length : 0) + ", expectedLen=" + expected.length + ")"
+  );
+}
+
+// Simulate a <= v1.2.0 data.json with plaintext appKey while the keychain slot is empty
+const originalAppKey = plugin.settings.appKey || "";
+const legacyKey = "legacy-key-${runId}";
+await app.vault.adapter.write(dir + "/data.json", JSON.stringify({ ...data, appKey: legacyKey }));
+app.secretStorage.setSecret(secretIds.appKey, "");
+return { originalAppKey, legacyKey };
+`
+      );
+
+      obsidianCli(vaultName, ["plugin:reload", `id=${PLUGIN_ID}`], 30000);
+
+      obsidianEvalJson(
+        vaultName,
+        `
+${REMOTE_HELPER_JS}
+await sleep(500);
+const plugin = getPlugin();
+const dir = app.vault.configDir + "/plugins/${PLUGIN_ID}";
+const raw = await app.vault.adapter.read(dir + "/data.json");
+const data = JSON.parse(raw);
+assertTrue(
+  !Object.prototype.hasOwnProperty.call(data, "appKey"),
+  "legacy appKey plaintext must be stripped from data.json after migration"
+);
+const migratedKey = ${JSON.stringify(audit.legacyKey)};
+const stored = app.secretStorage.getSecret("baidu-netdisk-sync-app-key");
+assertTrue(stored === migratedKey, "legacy appKey must be migrated into OS keychain");
+assertTrue(plugin.settings.appKey === migratedKey, "migrated appKey must be hydrated into in-memory settings");
+
+// Restore original credentials
+plugin.settings.appKey = ${JSON.stringify(audit.originalAppKey)};
+await plugin.saveSettings();
+const restored = app.secretStorage.getSecret("baidu-netdisk-sync-app-key");
+assertTrue(
+  (restored || "") === ${JSON.stringify(audit.originalAppKey)},
+  "original appKey must be restored in keychain"
+);
+return { migratedOk: true };
+`
+      );
+
+      return {
+        summary: "data.json stripped of all secrets, credentials served from OS keychain, legacy plaintext auto-migrated"
       };
     });
 

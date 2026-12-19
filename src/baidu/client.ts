@@ -1,5 +1,6 @@
 import { BaiduOAuthManager } from "./oauth";
 import { buildMultipartFormData } from "./multipart";
+import { logWarn } from "../util/logger";
 import {
   BaiduCreateResponse,
   BaiduFileItem,
@@ -629,7 +630,7 @@ export class BaiduClient {
     const data = parseJsonPreserveIds<BaiduCreateResponse>(resp.text);
     // errno 0 = success, -8 = dir already exists (ignore)
     if (data.errno !== 0 && data.errno !== -8) {
-      console.warn(`[BaiduSync] createDirectory warning path=${remotePath} errno=${data.errno}`);
+      logWarn(`createDirectory warning path=${remotePath} errno=${data.errno}`);
     }
   }
 
